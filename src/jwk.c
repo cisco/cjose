@@ -550,6 +550,25 @@ static const char *_cjose_jwk_ec_group_name_for_curve(cjose_jwk_ec_curve crv)
     return nid == NID_undef ? NULL : OBJ_nid2sn(nid);
 }
 
+// OSSL_PARAM_BLD_to_param copies every value into one block, and
+// OSSL_PARAM_free releases that block as it is: a private key that went into
+// it has to be wiped first. A key goes in as a number or as an octet string,
+// and those are the kinds that are wiped; the other kinds are left alone, the
+// pointer ones in particular, whose size is not that of what the block holds
+static void _cjose_jwk_params_free(OSSL_PARAM *params)
+{
+    for (OSSL_PARAM *p = params; NULL != p && NULL != p->key; p++)
+    {
+        if (NULL != p->data
+            && (OSSL_PARAM_UNSIGNED_INTEGER == p->data_type || OSSL_PARAM_INTEGER == p->data_type
+                || OSSL_PARAM_OCTET_STRING == p->data_type))
+        {
+            _cjose_cleanse(p->data, p->data_size);
+        }
+    }
+    OSSL_PARAM_free(params);
+}
+
 static EVP_PKEY *_cjose_jwk_EC_from_params(const char *group_name, const uint8_t *pub, size_t pub_len, const BIGNUM *priv)
 {
     EVP_PKEY *key = NULL;
@@ -587,7 +606,7 @@ static EVP_PKEY *_cjose_jwk_EC_from_params(const char *group_name, const uint8_t
 cleanup:
     EVP_PKEY_CTX_free(check_ctx);
     EVP_PKEY_CTX_free(ctx);
-    OSSL_PARAM_free(params);
+    _cjose_jwk_params_free(params);
     OSSL_PARAM_BLD_free(bld);
     return key;
 }
@@ -1011,7 +1030,7 @@ create_EC_cleanup:
     EC_GROUP_free(group);
     if (bnD)
     {
-        BN_free(bnD);
+        BN_clear_free(bnD);
         bnD = NULL;
     }
     if (bnX)
@@ -1212,8 +1231,11 @@ static bool _cjose_jwk_OKP_public_fields(const cjose_jwk_t *jwk, json_t *json, c
         CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto _okp_to_string_cleanup;
     }
-    len = numsize;
-    if (1 != EVP_PKEY_get_raw_public_key(keydata->key, buffer, &len) || len != numsize)
+    // read the parameter itself, as for the private key below: OpenSSL 3.0.0
+    // and 3.0.1 put the private key in the block that
+    // EVP_PKEY_get_raw_public_key has the key exported into as well
+    len = 0;
+    if (1 != EVP_PKEY_get_octet_string_param(keydata->key, OSSL_PKEY_PARAM_PUB_KEY, buffer, numsize, &len) || len != numsize)
     {
         CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
         goto _okp_to_string_cleanup;
@@ -1269,8 +1291,10 @@ static bool _cjose_jwk_OKP_private_fields(const cjose_jwk_t *jwk, json_t *json, 
         goto _okp_to_string_cleanup;
     }
 
-    len = numsize;
-    rc = EVP_PKEY_get_raw_private_key(keydata->key, buffer, &len);
+    // read the parameter itself: EVP_PKEY_get_raw_private_key has the key
+    // exported into a parameter block of OpenSSL's own first, which OpenSSL
+    // before 4.0 frees without clearing it
+    rc = EVP_PKEY_get_octet_string_param(keydata->key, OSSL_PKEY_PARAM_PRIV_KEY, buffer, numsize, &len);
     if (1 != rc)
     {
         CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
@@ -1509,7 +1533,7 @@ _cjose_jwk_akp_pkey(cjose_jwk_akp_alg alg, const uint8_t *priv, size_t privlen, 
     }
 
 _akp_pkey_cleanup:
-    OSSL_PARAM_free(params);
+    _cjose_jwk_params_free(params);
     OSSL_PARAM_BLD_free(bld);
     EVP_PKEY_CTX_free(ctx);
     return key;
@@ -1700,8 +1724,11 @@ cjose_jwk_t *cjose_jwk_create_OKP_spec(const cjose_jwk_okp_keyspec *spec, cjose_
                 CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
                 goto create_OKP_spec_cleanup;
             }
-            pub_len = numsize;
-            if (1 != EVP_PKEY_get_raw_public_key(pkey, pub, &pub_len) || pub_len != numsize)
+            // read as a parameter: EVP_PKEY_get_raw_public_key has the key
+            // exported into a block that OpenSSL 3.0.0 and 3.0.1 put the
+            // private key in too, and free without clearing it
+            pub_len = 0;
+            if (1 != EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, numsize, &pub_len) || pub_len != numsize)
             {
                 CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
                 goto create_OKP_spec_cleanup;
@@ -2134,7 +2161,7 @@ cjose_jwk_t *cjose_jwk_create_RSA_spec(const cjose_jwk_rsa_keyspec *spec, cjose_
         goto create_RSA_spec_failed;
     }
 
-    OSSL_PARAM_free(params);
+    _cjose_jwk_params_free(params);
     OSSL_PARAM_BLD_free(bld);
     EVP_PKEY_CTX_free(ctx);
     BN_free(n);
@@ -2145,7 +2172,7 @@ cjose_jwk_t *cjose_jwk_create_RSA_spec(const cjose_jwk_rsa_keyspec *spec, cjose_
 create_RSA_spec_failed:
     EVP_PKEY_free(key);
     EVP_PKEY_CTX_free(ctx);
-    OSSL_PARAM_free(params);
+    _cjose_jwk_params_free(params);
     OSSL_PARAM_BLD_free(bld);
     BN_free(n);
     BN_free(e);

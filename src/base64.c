@@ -8,6 +8,8 @@
 #include <cjose/base64.h>
 #include <cjose/util.h>
 
+#include "include/util_int.h"
+
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -115,8 +117,7 @@ _cjose_base64_decode_impl(const char *input, size_t inlen, uint8_t **output, siz
         if (0xff == val)
         {
             CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
-            cjose_get_dealloc()(buffer);
-            return false;
+            goto b64_decode_failed;
         }
         idx++;
 
@@ -162,10 +163,9 @@ _cjose_base64_decode_impl(const char *input, size_t inlen, uint8_t **output, siz
     return true;
 
 b64_decode_failed:
-    if (NULL != buffer)
-    {
-        cjose_get_dealloc()(buffer);
-    }
+    // what was decoded up to the point of failure may be the better part of a
+    // private key, and the decoder cannot know: wipe it like one
+    _cjose_cleanse_dealloc(buffer, rlen);
     return false;
 }
 

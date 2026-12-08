@@ -5,6 +5,7 @@
 #include "check_cjose.h"
 
 #include <stdlib.h>
+#include <cjose/util.h>
 
 Suite *cjose_suite(void)
 {
@@ -15,6 +16,12 @@ Suite *cjose_suite(void)
 
 int main(void)
 {
+    // OpenSSL takes other allocators only before it has allocated anything.
+    // Hand it cjose's here, which follow whatever is installed at the time,
+    // so that a test that installs its own later on sees what OpenSSL frees as
+    // well, whichever tests ran before it
+    cjose_set_alloc_funcs(NULL, NULL, NULL);
+
     // setup suites
     SRunner *runner = srunner_create(cjose_suite());
 
