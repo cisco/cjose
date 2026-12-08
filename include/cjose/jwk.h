@@ -277,6 +277,9 @@ cjose_jwk_t *cjose_jwk_create_EC_random(cjose_jwk_ec_curve crv, cjose_err *err);
  * Creates a new Elliptic-Curve JWK, using the given the raw values for
  * the private and/or public keys.
  *
+ * When the private key <tt>d</tt> is given, the public key is derived from
+ * it, and <tt>x</tt> and <tt>y</tt> are not looked at.
+ *
  * \b NOTE: The caller MUST call cjose_jwk_release() to release the JWK's
  * resources.
  *

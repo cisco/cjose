@@ -881,7 +881,9 @@ create_EC_failed:
     return NULL;
 }
 
-cjose_jwk_t *cjose_jwk_create_EC_spec(const cjose_jwk_ec_keyspec *spec, cjose_err *err)
+// match_public is for a key that is imported: the "x" and "y" that come with
+// a "d" then have to be the public key of that "d"
+static cjose_jwk_t *_cjose_jwk_create_EC_spec(const cjose_jwk_ec_keyspec *spec, bool match_public, cjose_err *err)
 {
     cjose_jwk_t *jwk = NULL;
     EVP_PKEY *key = NULL;
@@ -890,6 +892,8 @@ cjose_jwk_t *cjose_jwk_create_EC_spec(const cjose_jwk_ec_keyspec *spec, cjose_er
     BIGNUM *bnD = NULL;
     BIGNUM *bnX = NULL;
     BIGNUM *bnY = NULL;
+    BIGNUM *bnQx = NULL;
+    BIGNUM *bnQy = NULL;
     uint8_t pub[1 + 2 * 66];
     size_t pub_len = 0;
 
@@ -937,8 +941,36 @@ cjose_jwk_t *cjose_jwk_create_EC_spec(const cjose_jwk_ec_keyspec *spec, cjose_er
             goto create_EC_failed;
         }
 
-        // public key is set below
-        // ignore provided public key!
+        // the public key is set below, from the private one, and a public
+        // key that came with it is not used. In a key that is imported it has
+        // to be that same key, though: an "x" and "y" that belong to another
+        // "d" do not make a key pair, and one coordinate without the other
+        // does not make a public key
+        if (match_public && ((NULL != spec->x && 0 < spec->xlen) || (NULL != spec->y && 0 < spec->ylen)))
+        {
+            if (!hasPub)
+            {
+                CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+                goto create_EC_failed;
+            }
+
+            bnX = BN_bin2bn(spec->x, spec->xlen, NULL);
+            bnY = BN_bin2bn(spec->y, spec->ylen, NULL);
+            bnQx = BN_new();
+            bnQy = BN_new();
+            if (!bnX || !bnY || !bnQx || !bnQy)
+            {
+                CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
+                goto create_EC_failed;
+            }
+
+            if (1 != EC_POINT_get_affine_coordinates(group, Q, bnQx, bnQy, NULL) || 0 != BN_cmp(bnX, bnQx)
+                || 0 != BN_cmp(bnY, bnQy))
+            {
+                CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+                goto create_EC_failed;
+            }
+        }
         hasPub = false;
     }
     if (hasPub)
@@ -1024,8 +1056,18 @@ create_EC_cleanup:
         BN_free(bnY);
         bnY = NULL;
     }
+    BN_free(bnQx);
+    BN_free(bnQy);
 
     return jwk;
+}
+
+cjose_jwk_t *cjose_jwk_create_EC_spec(const cjose_jwk_ec_keyspec *spec, cjose_err *err)
+{
+    // with a "d" the public key is derived from it, and the "x" and "y" of
+    // the key specification are not looked at: this function never has, so a
+    // caller may have left them unset
+    return _cjose_jwk_create_EC_spec(spec, false, err);
 }
 
 cjose_jwk_ec_curve cjose_jwk_EC_get_curve(const cjose_jwk_t *jwk, cjose_err *err)
@@ -2297,9 +2339,13 @@ static cjose_jwk_t *_cjose_jwk_import_EC(json_t *jwk_json, cjose_err *err)
         goto import_EC_cleanup;
     }
 
-    // get the decoded value of the x coordinate
+    // get the decoded value of the x coordinate. An "x" or a "y" that is
+    // present but carries no value is a malformed key, and with a "d" beside
+    // it there would be nothing to hold against the private key. No value is
+    // no string, an empty one, or one that decodes to nothing
     x_buflen = (size_t)_cjose_jwk_ec_size_for_curve(crv, err);
-    if (!_cjose_jwk_decode_json_object_base64url_attribute(jwk_json, CJOSE_JWK_X_STR, &x_buffer, &x_buflen, err))
+    if (!_cjose_jwk_decode_json_object_base64url_attribute(jwk_json, CJOSE_JWK_X_STR, &x_buffer, &x_buflen, err)
+        || (NULL != json_object_get(jwk_json, CJOSE_JWK_X_STR) && (NULL == x_buffer || 0 == x_buflen)))
     {
         CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         goto import_EC_cleanup;
@@ -2307,7 +2353,8 @@ static cjose_jwk_t *_cjose_jwk_import_EC(json_t *jwk_json, cjose_err *err)
 
     // get the decoded value of the y coordinate
     y_buflen = (size_t)_cjose_jwk_ec_size_for_curve(crv, err);
-    if (!_cjose_jwk_decode_json_object_base64url_attribute(jwk_json, CJOSE_JWK_Y_STR, &y_buffer, &y_buflen, err))
+    if (!_cjose_jwk_decode_json_object_base64url_attribute(jwk_json, CJOSE_JWK_Y_STR, &y_buffer, &y_buflen, err)
+        || (NULL != json_object_get(jwk_json, CJOSE_JWK_Y_STR) && (NULL == y_buffer || 0 == y_buflen)))
     {
         CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         goto import_EC_cleanup;
@@ -2335,8 +2382,8 @@ static cjose_jwk_t *_cjose_jwk_import_EC(json_t *jwk_json, cjose_err *err)
     ec_keyspec.d = d_buffer;
     ec_keyspec.dlen = d_buflen;
 
-    // create the jwk
-    jwk = cjose_jwk_create_EC_spec(&ec_keyspec, err);
+    // create the jwk; an "x" and "y" beside a "d" have to be its public key
+    jwk = _cjose_jwk_create_EC_spec(&ec_keyspec, true, err);
 
 import_EC_cleanup:
     if (NULL != x_buffer)
