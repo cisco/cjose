@@ -1705,6 +1705,104 @@ START_TEST(test_cjose_jwk_import_unsupported_rsa_oth)
 }
 END_TEST
 
+// RFC 7518 section 6.3.2 makes "d" REQUIRED for a private key, and "p", "q",
+// "dp", "dq" and "qi" are members of a private key. A JWK that carried some of
+// them without "d" had them dropped and was imported as a public key
+START_TEST(test_cjose_jwk_import_private_member_without_d)
+{
+    cjose_err err;
+    static const char *const members[] = { "p", "q", "dp", "dq", "qi" };
+    const size_t nmembers = sizeof(members) / sizeof(members[0]);
+
+    cjose_jwk_t *rsa = cjose_jwk_create_RSA_random(2048, NULL, 0, &err);
+    ck_assert_msg(NULL != rsa, "cjose_jwk_create_RSA_random failed: %s", err.message);
+    char *full = cjose_jwk_to_json(rsa, true, &err);
+    ck_assert(NULL != full);
+
+    // every non-empty choice of the five members, each time without "d"
+    for (unsigned int mask = 1; mask < (1u << nmembers); mask++)
+    {
+        json_t *obj = json_loads(full, 0, NULL);
+        ck_assert(NULL != obj);
+        ck_assert(0 == json_object_del(obj, "d"));
+        for (size_t m = 0; m < nmembers; m++)
+        {
+            if (0 == (mask & (1u << m)))
+            {
+                ck_assert(0 == json_object_del(obj, members[m]));
+            }
+        }
+        char *partial = json_dumps(obj, JSON_COMPACT);
+        ck_assert(NULL != partial);
+        memset(&err, 0, sizeof(err));
+        cjose_jwk_t *bad = cjose_jwk_import(partial, strlen(partial), &err);
+        ck_assert_msg(NULL == bad, "private members without d were accepted (mask 0x%x): %s", mask, partial);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        free(partial);
+        json_decref(obj);
+    }
+
+    // cjose_jwk_create_RSA_spec is not the JWK import: it takes the other
+    // members only beside a "d", and makes a public key of n and e without one
+    cjose_jwk_rsa_keyspec spec;
+    memset(&spec, 0, sizeof(spec));
+    ck_assert(cjose_base64url_decode(RSA_n, strlen(RSA_n), &spec.n, &spec.nlen, &err));
+    ck_assert(cjose_base64url_decode(RSA_e, strlen(RSA_e), &spec.e, &spec.elen, &err));
+    ck_assert(cjose_base64url_decode(RSA_p, strlen(RSA_p), &spec.p, &spec.plen, &err));
+    ck_assert(cjose_base64url_decode(RSA_q, strlen(RSA_q), &spec.q, &spec.qlen, &err));
+    cjose_jwk_t *pub = cjose_jwk_create_RSA_spec(&spec, &err);
+    ck_assert_msg(NULL != pub, "a key specification without d was refused: %s", err.message);
+    char *pub_json = cjose_jwk_to_json(pub, true, &err);
+    ck_assert(NULL != pub_json);
+    ck_assert(NULL == strstr(pub_json, "\"d\"") && NULL == strstr(pub_json, "\"p\"") && NULL == strstr(pub_json, "\"q\""));
+    cjose_get_dealloc()(pub_json);
+    cjose_jwk_release(pub);
+    cjose_get_dealloc()(spec.n);
+    cjose_get_dealloc()(spec.e);
+    _cjose_cleanse_dealloc(spec.p, spec.plen);
+    _cjose_cleanse_dealloc(spec.q, spec.qlen);
+
+    // "d" on its own, and "d" with any complete group beside it, still import
+    static const char *const kept[][5] = {
+        { NULL },
+        { "p", "q", NULL },
+        { "dp", "dq", "qi", NULL },
+        { "p", "q", "dp", "dq", "qi" },
+    };
+    for (size_t k = 0; k < sizeof(kept) / sizeof(kept[0]); k++)
+    {
+        json_t *obj = json_loads(full, 0, NULL);
+        ck_assert(NULL != obj);
+        for (size_t m = 0; m < nmembers; m++)
+        {
+            bool keep = false;
+            for (size_t i = 0; i < 5 && NULL != kept[k][i]; i++)
+            {
+                keep = keep || 0 == strcmp(kept[k][i], members[m]);
+            }
+            if (!keep)
+            {
+                ck_assert(0 == json_object_del(obj, members[m]));
+            }
+        }
+        char *partial = json_dumps(obj, JSON_COMPACT);
+        ck_assert(NULL != partial);
+        memset(&err, 0, sizeof(err));
+        cjose_jwk_t *ok = cjose_jwk_import(partial, strlen(partial), &err);
+        ck_assert_msg(NULL != ok, "a private key with d was refused: %s", partial);
+        char *again = cjose_jwk_to_json(ok, true, &err);
+        ck_assert(NULL != again && NULL != strstr(again, "\"d\""));
+        cjose_get_dealloc()(again);
+        cjose_jwk_release(ok);
+        free(partial);
+        json_decref(obj);
+    }
+
+    cjose_get_dealloc()(full);
+    cjose_jwk_release(rsa);
+}
+END_TEST
+
 // RFC 7518 section 6.3.2 gives every private member a base64url value: one that is present
 // but carries no value is a malformed key, and reading it as an absent member
 // turned the key into a public one
@@ -2791,6 +2889,7 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_import_valid);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_invalid);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_unsupported_rsa_oth);
+    tcase_add_test(tc_jwk, test_cjose_jwk_import_private_member_without_d);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_empty_private_member);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_underflow_length);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_no_zero_termination);

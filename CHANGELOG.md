@@ -27,6 +27,7 @@
 * Validate the headers a JWE leaves the encryption with, after every recipient has been encrypted to, so cjose_jwe_encrypt* cannot return a JWE that cjose_jwe_import* refuses (#188)
 * Refuse a header parameter the algorithm produces itself when the caller supplies it, wherever it sits: "iv" and "tag" for the AES GCM key wrapping algorithms, "epk" for ECDH-ES and "p2s" for PBES2. 0.8.0 silently replaced an "epk" in the protected header with the generated one and left one in the shared or a per-recipient header standing beside it (#185, #188)
 * Refuse an "epk" that names a private member at all, whatever its value: RFC 7518 section 4.6.1.1 gives the header the public key parameters of the ephemeral key and nothing else (#186)
+* Refuse an RSA JWK that carries "p", "q", "dp", "dq" or "qi" without "d": RFC 7518 section 6.3.2 requires "d" in a private key, and the others are members of a private key. Such a JWK had those members dropped and imported as a public key (#204)
 * Refuse an RSA JWK whose private member "d", "p", "q", "dp", "dq" or "qi" is present but carries no usable value, an empty string, null, base64url padding only or a value that is zero. The first three were reported the same way an absent member is, so the key imported as a public one; a zero value imported as a private key whose export cjose could not read back (#189, #192, #193)
 * Refuse an EC JWK whose "d" is present but carries no usable value instead of reading it as a public key, the rule the RSA members above follow (RFC 7518 section 6.2.2) (#186)
 * Refuse an RSA JWK that carries "oth": only two-prime keys are supported, and RFC 7518 section 6.3.2.7 requires a consumer that does not support multi-prime keys not to use such a key, which was silently read as a two-prime key (#190)
@@ -34,7 +35,7 @@
 
 ### Compatibility
 
-Beside the "crit" refusal above, these rules refuse JOSE input or calls that 0.8.0 accepted. The disjointness rule refuses a JWE that repeats a member name across two header locations, including a repetition that carries no risk such as "kid", on import and on encryption. Supplying an "epk" of your own to an ECDH-ES encryption is refused rather than overwritten, as is an "iv", "tag" or "p2s" for the algorithms this release adds. An "epk" that names a private member is refused on decryption. An RSA or EC JWK whose private members are present but valueless no longer imports, and neither does an RSA JWK that carries "oth".
+Beside the "crit" refusal above, these rules refuse JOSE input or calls that 0.8.0 accepted. The disjointness rule refuses a JWE that repeats a member name across two header locations, including a repetition that carries no risk such as "kid", on import and on encryption. Supplying an "epk" of your own to an ECDH-ES encryption is refused rather than overwritten, as is an "iv", "tag" or "p2s" for the algorithms this release adds. An "epk" that names a private member is refused on decryption. An RSA or EC JWK whose private members are present but valueless no longer imports, and neither does an RSA JWK that carries "oth". An RSA JWK that carries a private member but no "d" no longer imports as a public key.
 
 <a name="0.8.1"></a>
 ## [0.8.1](https://github.com/cisco/cjose/0.8.0..0.8.1)  (2026-09-14)
