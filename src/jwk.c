@@ -1880,15 +1880,16 @@ static bool _cjose_jwk_decode_json_object_base64url_attribute(
     }
 
     // if a particular decoded length is expected, check for that
-    if (*buflen != 0)
+    const size_t expected_buflen = *buflen;
+    if (expected_buflen != 0)
     {
         const char *end = NULL;
         for (end = str + strlen(str) - 1; *end == '=' && end > str; --end)
             ;
         size_t unpadded_len = end + 1 - str - ((*end == '=') ? 1 : 0);
-        // number of unpadded base64url characters for *buflen bytes,
-        // i.e. ceil(4 * buflen / 3) computed with integer arithmetic
-        size_t expected_len = (4 * (*buflen) + 2) / 3;
+        // number of unpadded base64url characters for expected_buflen bytes,
+        // i.e. ceil(4 * expected_buflen / 3) computed with integer arithmetic
+        size_t expected_len = (4 * expected_buflen + 2) / 3;
 
         if (expected_len != unpadded_len)
         {
@@ -1902,6 +1903,21 @@ static bool _cjose_jwk_decode_json_object_base64url_attribute(
     // decode the base64url encoded string to the allocated buffer
     if (!cjose_base64url_decode(str, strlen(str), buffer, buflen, err))
     {
+        *buflen = 0;
+        *buffer = NULL;
+        return false;
+    }
+
+    // the check above counts base64url characters up to the trailing padding,
+    // and the decoder stops at the first padding character wherever it is, so
+    // a string of the right length that carries a '=' before its end decodes
+    // to fewer octets than expected, or to none at all; such a value is not
+    // the member it claims to be, whatever the caller would make of the rest
+    if (expected_buflen != 0 && expected_buflen != *buflen)
+    {
+        // the attribute may be (part of) a private key
+        _cjose_cleanse_dealloc(*buffer, *buflen);
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         *buflen = 0;
         *buffer = NULL;
         return false;

@@ -1,5 +1,16 @@
 # Release Notes #
 
+<a name="unreleased"></a>
+## Unreleased
+
+### Fix
+
+* An EC or OKP JWK member of a fixed size, "x", "y" and "d", is held to that size once it is decoded. Its length was checked in base64url characters only, and the decoder stops at the first "=" wherever it is, so a value of the right length that carries a "=" before its end decoded to fewer octets than the member holds, or to none: an OKP "d" that begins with one was read as absent and the key imported as a public one, and an EC "d" cut short by one imported as a private key with a different value ([#203](https://github.com/cisco/cjose/pull/203))
+
+### Compatibility
+
+An EC or OKP JWK whose "x", "y" or "d" has base64url padding anywhere but at its end no longer imports. Most such keys were refused already; the ones that imported are those described above, which carry a "d", and a public EC key whose shortened "x" or "y" still names a point on the curve. Padding at the end of a member is accepted as before.
+
 <a name="0.8.1"></a>
 ## [0.8.1](https://github.com/cisco/cjose/0.8.0..0.8.1)  (2026-09-14)
 
