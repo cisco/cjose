@@ -31,10 +31,13 @@
 * Refuse an EC JWK whose "d" is present but carries no usable value instead of reading it as a public key, the rule the RSA members above follow (RFC 7518 section 6.2.2) (#186)
 * Refuse an RSA JWK that carries "oth": only two-prime keys are supported, and RFC 7518 section 6.3.2.7 requires a consumer that does not support multi-prime keys not to use such a key, which was silently read as a two-prime key (#190)
 * cjose_jwe_decrypt with a NULL cjose_err dereferenced it when decrypting with ECDH-ES+A128KW, ECDH-ES+A192KW or ECDH-ES+A256KW; the trailing cjose_err of the public API may be NULL (#191)
+* cjose_base64_decode and cjose_base64url_decode refuse input in which anything but padding follows a padding character; RFC 4648 section 3.3 has a pad character before the end of the data rejected like any other character outside the alphabet. They stopped at the first "=" and returned what stood in front of it, and everything cjose decodes goes through them: an oct "k" or an RSA private member with a "=" before its end imported as a shorter key or as another value, a compact JWS whose payload held one verified and handed out the payload up to that point, and a JWS signature or a JWE initialization vector, ciphertext or authentication tag was accepted with data appended to it behind a "=" (#205)
 
 ### Compatibility
 
 Beside the "crit" refusal above, these rules refuse JOSE input or calls that 0.8.0 accepted. The disjointness rule refuses a JWE that repeats a member name across two header locations, including a repetition that carries no risk such as "kid", on import and on encryption. Supplying an "epk" of your own to an ECDH-ES encryption is refused rather than overwritten, as is an "iv", "tag" or "p2s" for the algorithms this release adds. An "epk" that names a private member is refused on decryption. An RSA or EC JWK whose private members are present but valueless no longer imports, and neither does an RSA JWK that carries "oth".
+
+The base64 and base64url decoders refuse a value in which data follows a padding character, where 0.8.0 read the part in front of the padding and ignored the rest. That reaches everything that is decoded with them: the members of a JWK, the base64url encoded parts of a JWE or JWS, header parameters that hold a base64url value such as "apu", "apv" and "p2s", on encryption as well where the caller supplies one, and the callers of cjose_base64_decode and cjose_base64url_decode. Padding at the end of a value is accepted as before.
 
 <a name="0.8.1"></a>
 ## [0.8.1](https://github.com/cisco/cjose/0.8.0..0.8.1)  (2026-09-14)
