@@ -2149,8 +2149,9 @@ START_TEST(test_cjose_jwk_private_key_wiped)
     bool imported = false;
     size_t unwiped = 0;
 
-    // nothing below means anything unless OpenSSL allocates through the
-    // allocators of this test (see main() in check_cjose.c)
+    // what OpenSSL frees is seen only if it allocates through the allocators
+    // of this test (see main() in check_cjose.c), and without that the part
+    // of what follows that is about OpenSSL means nothing
     memset(_wipe_blocks, 0, sizeof(_wipe_blocks));
     _wipe_tracked = 0;
     cjose_set_alloc_funcs(_wipe_alloc, _wipe_realloc, _wipe_dealloc);
@@ -2160,7 +2161,16 @@ START_TEST(test_cjose_jwk_private_key_wiped)
     const bool routed = (1 == _wipe_tracked);
     OPENSSL_free(probe);
     cjose_set_alloc_funcs(NULL, NULL, NULL);
+#if defined(__s390__)
+    // on s390x, OpenSSL 3.2 and a number of releases after it allocate while
+    // the library is being loaded: OPENSSL_cpuid_setup registers an atexit
+    // handler for the crypto card device. They take no allocators from anyone
+    // after that, so there is nothing main() can do about it. What cjose
+    // frees is still looked into there, what OpenSSL frees is not
+    (void)routed;
+#else
     ck_assert_msg(routed, "OpenSSL does not allocate through the allocators of the test");
+#endif
 
     // EC: "d" on its own, the public key is derived from it
     static const struct
