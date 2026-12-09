@@ -861,6 +861,71 @@ START_TEST(test_cjose_jws_import_invalid_serialization)
 }
 END_TEST
 
+// the three segments of a compact JWS go through the base64url decoder, which
+// stopped at the first '=' and did not look at what followed: a segment with
+// one before its end was read as the octets in front of it, so a payload was
+// handed out shorter than the one the signature covers and a signature
+// verified with data appended to it
+START_TEST(test_cjose_jws_import_data_after_padding)
+{
+    cjose_err err;
+    static const char *JWK = "{ \"kty\": \"oct\", \"k\": \"ZMpktzGq1g6_r4fKVdnx9OaYr4HjxPjIs7l7SwAsgsg\" }";
+    static const char *PLAIN = "data after padding";
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK, strlen(JWK), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(NULL != hdr);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_HS256, &err));
+    cjose_jws_t *jws = cjose_jws_sign(jwk, hdr, (const uint8_t *)PLAIN, strlen(PLAIN), &err);
+    ck_assert_msg(NULL != jws, "cjose_jws_sign failed: %s", err.message);
+    const char *compact = NULL;
+    ck_assert(cjose_jws_export(jws, &compact, &err));
+
+    const char *dot1 = strchr(compact, '.');
+    ck_assert(NULL != dot1);
+    const char *dot2 = strchr(dot1 + 1, '.');
+    ck_assert(NULL != dot2);
+    const size_t len = strlen(compact);
+    const size_t seg_end[] = { (size_t)(dot1 - compact), (size_t)(dot2 - compact), len };
+    const size_t seg_len[] = { seg_end[0], seg_end[1] - seg_end[0] - 1, len - seg_end[1] - 1 };
+    static const char *const seg_name[] = { "header", "payload", "signature" };
+
+    for (size_t s = 0; s < 3; s++)
+    {
+        // a '=' and one or two more characters behind the segment; a length of
+        // one more than a multiple of four is refused whatever it holds
+        const char *tail = (1 != (seg_len[s] + 2) % 4) ? "=A" : "=AA";
+        char *changed = (char *)malloc(len + strlen(tail) + 1);
+        ck_assert(NULL != changed);
+        memcpy(changed, compact, seg_end[s]);
+        memcpy(changed + seg_end[s], tail, strlen(tail));
+        memcpy(changed + seg_end[s] + strlen(tail), compact + seg_end[s], len - seg_end[s] + 1);
+
+        memset(&err, 0, sizeof(err));
+        cjose_jws_t *bad = cjose_jws_import(changed, strlen(changed), &err);
+        ck_assert_msg(NULL == bad, "a %s with data after padding was imported: %s", seg_name[s], changed);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        free(changed);
+    }
+
+    // padding and nothing else behind the signature is tolerated as it was
+    char *padded = (char *)malloc(len + 2);
+    ck_assert(NULL != padded);
+    memcpy(padded, compact, len);
+    memcpy(padded + len, "=", 2);
+    cjose_jws_t *same = cjose_jws_import(padded, strlen(padded), &err);
+    ck_assert_msg(NULL != same, "a padded signature was refused: %s", err.message);
+    ck_assert(cjose_jws_verify(same, jwk, &err));
+    cjose_jws_release(same);
+    free(padded);
+
+    cjose_jws_release(jws);
+    cjose_header_release(hdr);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
 START_TEST(test_cjose_jws_import_get_plain_before_verify)
 {
     cjose_err err;
@@ -2117,6 +2182,7 @@ Suite *cjose_jws_suite(void)
     tcase_add_test(tc_jws, test_cjose_jws_sign_with_bad_content);
     tcase_add_test(tc_jws, test_cjose_jws_import_export_compare);
     tcase_add_test(tc_jws, test_cjose_jws_import_invalid_serialization);
+    tcase_add_test(tc_jws, test_cjose_jws_import_data_after_padding);
     tcase_add_test(tc_jws, test_cjose_jws_import_get_plain_before_verify);
     tcase_add_test(tc_jws, test_cjose_jws_import_get_plain_after_verify);
     tcase_add_test(tc_jws, test_cjose_jws_verify_bad_params);

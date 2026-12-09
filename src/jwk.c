@@ -2504,6 +2504,17 @@ static cjose_jwk_t *_cjose_jwk_import_RSA(json_t *jwk_json, cjose_err *err)
         goto import_RSA_cleanup;
     }
 
+    // RFC 7518 section 6.3.2: "d" is REQUIRED for a private key, and "p", "q",
+    // "dp", "dq" and "qi" are members of a private key. A JWK that carries one
+    // of them without "d" is a malformed private key, not a public key with
+    // something extra: the key specification below takes them only beside a
+    // "d", so it would drop them and make a public key of it
+    if (NULL == d_buffer && (NULL != p_buffer || NULL != q_buffer || NULL != dp_buffer || NULL != dq_buffer || NULL != qi_buffer))
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        goto import_RSA_cleanup;
+    }
+
     // create an rsa keyspec
     cjose_jwk_rsa_keyspec rsa_keyspec;
     memset(&rsa_keyspec, 0, sizeof(cjose_jwk_rsa_keyspec));

@@ -208,6 +208,10 @@ cjose_jwk_t *cjose_jwk_create_RSA_random(size_t keysize, const uint8_t *e, size_
  * Creates a new RSA JWK, using the given raw value for the private
  * and/or public keys.
  *
+ * Without the private exponent <tt>d</tt> the result is a public key, and
+ * <tt>p</tt>, <tt>q</tt>, <tt>dp</tt>, <tt>dq</tt> and <tt>qi</tt> are not
+ * looked at.
+ *
  * \b NOTE: The caller MUST call cjose_jwk_release() to release the JWK's
  * resources.
  *

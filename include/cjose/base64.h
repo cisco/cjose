@@ -56,6 +56,9 @@ bool cjose_base64url_encode(const uint8_t *input, const size_t inlen, char **out
  *
  * \b NOTE: <tt>output</tt> is \b NOT NULL-terminated.
  *
+ * \b NOTE: padding is accepted at the end of <tt>input</tt> only; the
+ * decoding fails if anything but padding follows a padding character.
+ *
  * \param input The text string to decode.
  * \param inlen The length of <tt>input</tt>.
  * \param output The decoded octet string.
@@ -69,6 +72,9 @@ bool cjose_base64_decode(const char *input, const size_t inlen, uint8_t **output
  * Decodes the given string from URL-Safe Base64.
  *
  * \b NOTE: <tt>output</tt> is \b NOT NULL-terminated.
+ *
+ * \b NOTE: padding is accepted at the end of <tt>input</tt> only; the
+ * decoding fails if anything but padding follows a padding character.
  *
  * \param input The text string to decode.
  * \param inlen The length of <tt>input</tt>.
