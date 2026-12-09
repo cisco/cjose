@@ -1912,6 +1912,118 @@ START_TEST(test_cjose_jwk_import_with_base64url_padding)
 }
 END_TEST
 
+// a member of a fixed size has to decode to that size. Its length is checked
+// in base64url characters and the decoder stops at the first '=' wherever it
+// is, so a string of the right length with a '=' before its end used to leave
+// fewer octets than the member holds, or none at all: an EC or OKP "d" that
+// starts with one was read as absent and the key imported as a public one, an
+// EC "d" cut short by one imported as a private key with another, shorter
+// value, and an "x" or "y" could be emptied beside a "d" without a complaint
+START_TEST(test_cjose_jwk_import_misplaced_padding)
+{
+    cjose_err err;
+    static const char *const members[] = { "d", "x", "y", "priv", "pub" };
+    // a '=' at these offsets leaves a prefix that the decoder takes: nothing,
+    // then one, two and three octets
+    static const size_t offsets[] = { 0, 2, 3, 4 };
+
+    cjose_jwk_t *keys[9];
+    size_t nkeys = 0;
+    memset(&err, 0, sizeof(err));
+    keys[nkeys++] = cjose_jwk_create_EC_random(CJOSE_JWK_EC_P_256, &err);
+    keys[nkeys++] = cjose_jwk_create_EC_random(CJOSE_JWK_EC_P_384, &err);
+    keys[nkeys++] = cjose_jwk_create_EC_random(CJOSE_JWK_EC_P_521, &err);
+    keys[nkeys++] = cjose_jwk_create_EC_random(CJOSE_JWK_EC_SECP_256K1, &err);
+    keys[nkeys++] = cjose_jwk_create_OKP_random(CJOSE_JWK_OKP_ED25519, &err);
+    keys[nkeys++] = cjose_jwk_create_OKP_random(CJOSE_JWK_OKP_ED448, &err);
+    keys[nkeys++] = cjose_jwk_create_OKP_random(CJOSE_JWK_OKP_X25519, &err);
+    keys[nkeys++] = cjose_jwk_create_OKP_random(CJOSE_JWK_OKP_X448, &err);
+#ifdef HAVE_ML_DSA
+    keys[nkeys++] = cjose_jwk_create_AKP_random(CJOSE_JWK_AKP_ML_DSA_44, &err);
+#endif
+
+    for (size_t k = 0; k < nkeys; k++)
+    {
+        ck_assert_msg(NULL != keys[k], "key %zu was not generated: %s", k, err.message);
+
+        // the private serialization has every member, and it is where the
+        // check was missing; a public member without a "d" beside it was
+        // refused before as well, and has to stay that way
+        for (int priv = 1; priv >= 0; priv--)
+        {
+            char *json = cjose_jwk_to_json(keys[k], 0 != priv, &err);
+            ck_assert(NULL != json);
+
+            for (size_t m = 0; m < sizeof(members) / sizeof(members[0]); m++)
+            {
+                json_t *obj = json_loads(json, 0, NULL);
+                ck_assert(NULL != obj);
+                const char *value = json_string_value(json_object_get(obj, members[m]));
+                if (NULL == value)
+                {
+                    json_decref(obj);
+                    continue;
+                }
+
+                // room for the value and for the padding it may take
+                const size_t len = strlen(value);
+                ck_assert(len > 8);
+                char *orig = malloc(len + 1);
+                char *buf = malloc(len + 4);
+                ck_assert(NULL != orig && NULL != buf);
+                memcpy(orig, value, len + 1);
+
+                for (size_t o = 0; o < sizeof(offsets) / sizeof(offsets[0]); o++)
+                {
+                    memcpy(buf, orig, len + 1);
+                    buf[offsets[o]] = '=';
+                    ck_assert(0 == json_object_set_new(obj, members[m], json_string(buf)));
+                    char *mangled = json_dumps(obj, JSON_COMPACT);
+                    ck_assert(NULL != mangled);
+
+                    memset(&err, 0, sizeof(err));
+                    cjose_jwk_t *bad = cjose_jwk_import(mangled, strlen(mangled), &err);
+                    ck_assert_msg(NULL == bad, "key %zu: a %s with a '=' at offset %zu was accepted: %s", k, members[m], offsets[o],
+                                  mangled);
+                    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+                    free(mangled);
+                }
+
+                // padding where it belongs, at the end, is still taken, and
+                // the key that comes out is the one that went in (a value
+                // whose length is a multiple of four takes none)
+                memcpy(buf, orig, len + 1);
+                for (size_t n = len; 0 != n % 4; n++)
+                {
+                    buf[n] = '=';
+                    buf[n + 1] = '\0';
+                }
+                ck_assert(0 == json_object_set_new(obj, members[m], json_string(buf)));
+                char *padded = json_dumps(obj, JSON_COMPACT);
+                ck_assert(NULL != padded);
+                memset(&err, 0, sizeof(err));
+                cjose_jwk_t *fine = cjose_jwk_import(padded, strlen(padded), &err);
+                ck_assert_msg(NULL != fine, "key %zu: a padded %s was refused: %s", k, members[m], padded);
+                char *again = cjose_jwk_to_json(fine, 0 != priv, &err);
+                ck_assert(NULL != again);
+                ck_assert_str_eq(json, again);
+                cjose_get_dealloc()(again);
+                cjose_jwk_release(fine);
+                free(padded);
+
+                free(buf);
+                free(orig);
+                json_decref(obj);
+            }
+
+            cjose_get_dealloc()(json);
+        }
+
+        cjose_jwk_release(keys[k]);
+    }
+}
+END_TEST
+
 START_TEST(test_cjose_jwk_EC_import_with_priv_export_with_pub)
 {
     cjose_err err;
@@ -2954,6 +3066,7 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_import_underflow_length);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_no_zero_termination);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_with_base64url_padding);
+    tcase_add_test(tc_jwk, test_cjose_jwk_import_misplaced_padding);
     tcase_add_test(tc_jwk, test_cjose_jwk_EC_import_with_priv_export_with_pub);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_EC_public_private_mismatch);
     tcase_add_test(tc_jwk, test_cjose_jwk_hkdf);
