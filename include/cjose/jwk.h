@@ -510,6 +510,15 @@ cjose_jwk_akp_alg cjose_jwk_AKP_get_alg(const cjose_jwk_t *jwk, cjose_err *err);
  * Instantiates a new JWK given a JSON document representation conforming
  * to JSON Web Key (JWK) IETF ID draft-ietf-jose-json-web-key.
  *
+ * An Elliptic Curve private key is accepted without its public key. RFC 7518
+ * section 6.2.2 has such a key carry <tt>x</tt> and <tt>y</tt> beside
+ * <tt>d</tt>; a JWK with <tt>crv</tt> and <tt>d</tt> alone is imported all the
+ * same, as it always has been, and the public key is derived from
+ * <tt>d</tt>. This is an extension to the RFC, kept for compatibility, and it
+ * holds for EC keys only: every other key type has to come with its public
+ * members. When <tt>x</tt> or <tt>y</tt> is there beside <tt>d</tt>, both have
+ * to be, and they have to be the public key of that <tt>d</tt>.
+ *
  * \b NOTE: A successful call returns a new cjose_jwk_t object. It is the
  * caller's responsibility to call cjose_jwk_release() to release the JWK when
  * it is no longer needed.  Failure to do so will result in a memory leak.
@@ -527,6 +536,12 @@ cjose_jwk_t *cjose_jwk_import(const char *json, size_t len, cjose_err *err);
 /**
  * Instantiates a new JWK given a JSON object conforming to JSON Web Key (JWK)
  * IETF RFC 7518.
+ *
+ * As with cjose_jwk_import(), an Elliptic Curve private key is accepted
+ * without <tt>x</tt> and <tt>y</tt>, which is an extension to RFC 7518 section
+ * 6.2.2, and an <tt>x</tt> or <tt>y</tt> that is there beside <tt>d</tt> is
+ * held to the same rule: both have to be there, and be the public key of that
+ * <tt>d</tt>.
  *
  * \b NOTE: A successful call returns a new cjose_jwk_t object. It is the
  * caller's responsibility to call cjose_jwk_release() to release the JWK when

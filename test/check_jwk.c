@@ -2273,6 +2273,39 @@ _import_EC_with(const char *json, const char *name1, const char *value1, const c
     return jwk;
 }
 
+// sets a member of a JWK to a JSON value of any type, or removes it, and
+// imports the result
+static cjose_jwk_t *
+_import_EC_with_json(const char *json, const char *name1, json_t *value1, const char *name2, json_t *value2, cjose_err *err)
+{
+    const char *names[] = { name1, name2 };
+    json_t *values[] = { value1, value2 };
+    json_t *obj = json_loads(json, 0, NULL);
+    ck_assert(NULL != obj);
+    for (size_t i = 0; i < 2; i++)
+    {
+        if (NULL == names[i])
+        {
+            continue;
+        }
+        if (NULL == values[i])
+        {
+            ck_assert(0 == json_object_del(obj, names[i]));
+        }
+        else
+        {
+            ck_assert(0 == json_object_set(obj, names[i], values[i]));
+        }
+    }
+    char *str = json_dumps(obj, JSON_COMPACT);
+    ck_assert(NULL != str);
+    memset(err, 0, sizeof(*err));
+    cjose_jwk_t *jwk = cjose_jwk_import(str, strlen(str), err);
+    free(str);
+    json_decref(obj);
+    return jwk;
+}
+
 // RFC 7518 section 6.2.2: an EC private key carries the members of the public
 // key and "d". The public key is derived from "d", and an "x" and "y" that came
 // with it were not looked at: a key whose public members belonged to another
@@ -2320,8 +2353,8 @@ START_TEST(test_cjose_jwk_import_EC_public_private_mismatch)
         ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
 
         // and neither is one that is present but carries no value: an empty
-        // string, or one that decodes to nothing because it begins with the
-        // padding the decoder stops at
+        // string, or one that begins with padding, which 0.8.0 decoded to
+        // nothing and which is refused where it is decoded now
         bad = _import_EC_with(a_json, "x", "", "y", "", &err);
         ck_assert_msg(NULL == bad, "curve %d: an empty x and y were accepted beside d", (int)curves[c]);
         ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
@@ -2336,21 +2369,57 @@ START_TEST(test_cjose_jwk_import_EC_public_private_mismatch)
         no_x[0] = '=';
         no_y[0] = '=';
         bad = _import_EC_with(a_json, "x", no_x, "y", no_y, &err);
-        ck_assert_msg(NULL == bad, "curve %d: an x and y that decode to nothing were accepted beside d", (int)curves[c]);
+        ck_assert_msg(NULL == bad, "curve %d: an x and y that begin with padding were accepted beside d", (int)curves[c]);
         ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
         bad = _import_EC_with(a_json, "x", no_x, "y", NULL, &err);
-        ck_assert_msg(NULL == bad, "curve %d: an x that decodes to nothing was accepted beside d", (int)curves[c]);
+        ck_assert_msg(NULL == bad, "curve %d: an x that begins with padding was accepted beside d", (int)curves[c]);
         ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
         bad = _import_EC_with(a_json, "x", NULL, "y", no_y, &err);
-        ck_assert_msg(NULL == bad, "curve %d: a y that decodes to nothing was accepted beside d", (int)curves[c]);
+        ck_assert_msg(NULL == bad, "curve %d: a y that begins with padding was accepted beside d", (int)curves[c]);
         ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
         bad = _import_EC_with(a_json, "x", NULL, "y", "", &err);
         ck_assert_msg(NULL == bad, "curve %d: an empty y was accepted beside d", (int)curves[c]);
         ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        bad = _import_EC_with(a_json, "x", "", "y", NULL, &err);
+        ck_assert_msg(NULL == bad, "curve %d: an empty x was accepted beside d", (int)curves[c]);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
         free(no_x);
         free(no_y);
 
-        // the key as it is, and the key with "d" alone, are the same key
+        // nor is one that is not a string: a JSON null, a number or a boolean
+        // is present and is no coordinate, whether the other one is the same,
+        // is the right one or is missing
+        json_t *not_strings[] = { json_null(), json_integer(1), json_real(1.5), json_true() };
+        static const char *const what[] = { "null", "an integer", "a real", "a boolean" };
+        for (size_t n = 0; n < sizeof(not_strings) / sizeof(not_strings[0]); n++)
+        {
+            ck_assert(NULL != not_strings[n]);
+            bad = _import_EC_with_json(a_json, "x", not_strings[n], "y", not_strings[n], &err);
+            ck_assert_msg(NULL == bad, "curve %d: an x and y that are not strings (%s) were accepted beside d", (int)curves[c],
+                          what[n]);
+            ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+            bad = _import_EC_with_json(a_json, "x", not_strings[n], NULL, NULL, &err);
+            ck_assert_msg(NULL == bad, "curve %d: an x that is not a string (%s) was accepted beside d and y", (int)curves[c],
+                          what[n]);
+            ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+            bad = _import_EC_with_json(a_json, "y", not_strings[n], NULL, NULL, &err);
+            ck_assert_msg(NULL == bad, "curve %d: a y that is not a string (%s) was accepted beside d and x", (int)curves[c],
+                          what[n]);
+            ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+            bad = _import_EC_with_json(a_json, "x", not_strings[n], "y", NULL, &err);
+            ck_assert_msg(NULL == bad, "curve %d: an x that is not a string (%s) was accepted beside d, without a y",
+                          (int)curves[c], what[n]);
+            ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+            bad = _import_EC_with_json(a_json, "x", NULL, "y", not_strings[n], &err);
+            ck_assert_msg(NULL == bad, "curve %d: a y that is not a string (%s) was accepted beside d, without an x",
+                          (int)curves[c], what[n]);
+            ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+            json_decref(not_strings[n]);
+        }
+
+        // the key as it is, and the key with "d" alone, are the same key. RFC
+        // 7518 section 6.2.2 has a private key carry "x" and "y" as well; a
+        // "d" on its own is outside it, and is accepted as it always has been
         cjose_jwk_t *whole = _import_EC_with(a_json, NULL, NULL, NULL, NULL, &err);
         ck_assert_msg(NULL != whole, "curve %d: a matching key pair was refused: %s", (int)curves[c], err.message);
         cjose_jwk_t *d_only = _import_EC_with(a_json, "x", NULL, "y", NULL, &err);
