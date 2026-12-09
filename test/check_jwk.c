@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/provider.h>
 #include <jansson.h>
 #include <check.h>
 #include <cjose/jwk.h>
@@ -942,6 +944,109 @@ START_TEST(test_cjose_jwk_to_json_okp)
     cjose_get_dealloc()(json);
 
     cjose_jwk_release(jwk);
+}
+END_TEST
+
+// Makes a private X25519 or X448 key that no provider holds: a legacy key,
+// which is what OpenSSL makes of these key types when an ENGINE implements
+// them. An engine takes the deprecated API, which the tests are built
+// without. OpenSSL also makes a legacy key when it decodes a PKCS #8 private
+// key in a library context that has no provider to decode it with, and that
+// is what this does. RFC 8410 section 7 has the layout: the raw key is an
+// OCTET STRING inside the privateKey OCTET STRING.
+static EVP_PKEY *_okp_legacy_key(OSSL_LIB_CTX *libctx, int id, uint8_t oid, const uint8_t *d, size_t dlen)
+{
+    // SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.<oid> }, OCTET STRING { OCTET STRING { d } } }
+    uint8_t der[16 + 56] = { 0x30, 0x00, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x00, 0x04, 0x00, 0x04, 0x00 };
+    const unsigned char *in = der;
+    EVP_PKEY *key = NULL;
+
+    ck_assert(dlen <= sizeof(der) - 16);
+    der[1] = (uint8_t)(14 + dlen);
+    der[11] = oid;
+    der[13] = (uint8_t)(2 + dlen);
+    der[15] = (uint8_t)dlen;
+    memcpy(der + 16, d, dlen);
+
+    // the provider that was not there leaves an error behind, which is not
+    // one of the test that follows
+    ERR_set_mark();
+    key = d2i_PrivateKey_ex(id, NULL, &in, (long)(16 + dlen), libctx, NULL);
+    ERR_pop_to_mark();
+
+    return key;
+}
+
+// An OKP key that no provider holds is exported like one that a provider
+// holds. It has no parameters to read the raw key from, which is how the key
+// of a provider is read.
+START_TEST(test_cjose_jwk_to_json_okp_legacy_key)
+{
+    // the key pairs of the tests of cjose_jwk_create_OKP_spec above
+    const struct
+    {
+        cjose_jwk_okp_curve crv;
+        const char *name;
+        int id;
+        uint8_t oid;
+        const char *d;
+        const char *x;
+    } keys[] = {
+        { CJOSE_JWK_OKP_X25519, "X25519", EVP_PKEY_X25519, 0x6e, OKP_X25519_d, OKP_X25519_x },
+        { CJOSE_JWK_OKP_X448, "X448", EVP_PKEY_X448, 0x6f, OKP_X448_d, OKP_X448_x },
+    };
+    cjose_err err;
+
+    // a library context whose one provider has no keys and no decoders
+    OSSL_LIB_CTX *libctx = OSSL_LIB_CTX_new();
+    ck_assert(NULL != libctx);
+    OSSL_PROVIDER *none = OSSL_PROVIDER_load(libctx, "null");
+    ck_assert(NULL != none);
+
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+    {
+        cjose_jwk_okp_keyspec spec;
+        char expected[256];
+
+        memset(&spec, 0, sizeof(cjose_jwk_okp_keyspec));
+        spec.crv = keys[i].crv;
+        ck_assert(cjose_base64url_decode(keys[i].d, strlen(keys[i].d), &spec.d, &spec.dlen, &err));
+
+        // the JWK, and the same key again as one that no provider holds
+        cjose_jwk_t *jwk = cjose_jwk_create_OKP_spec(&spec, &err);
+        ck_assert_msg(NULL != jwk, "%s: cjose_jwk_create_OKP_spec failed: %s", keys[i].name, err.message);
+        EVP_PKEY *legacy = _okp_legacy_key(libctx, keys[i].id, keys[i].oid, spec.d, spec.dlen);
+        cjose_get_dealloc()(spec.d);
+        ck_assert_msg(NULL != legacy, "%s: OpenSSL made no key in a library context without key providers", keys[i].name);
+        ck_assert_msg(NULL == EVP_PKEY_get0_provider(legacy), "%s: a provider holds the key, so this would not test a legacy key",
+                      keys[i].name);
+
+        // which takes the place of the key in the JWK
+        okp_keydata *keydata = (okp_keydata *)jwk->keydata;
+        EVP_PKEY_free(keydata->key);
+        keydata->key = legacy;
+
+        // the public key is read from it
+        snprintf(expected, sizeof(expected), "{\"kty\":\"OKP\",\"crv\":\"%s\",\"x\":\"%s\"}", keys[i].name, keys[i].x);
+        char *json = cjose_jwk_to_json(jwk, false, &err);
+        ck_assert_msg(NULL != json, "%s: the public key of a key that no provider holds was not exported: %s", keys[i].name,
+                      err.message);
+        ck_assert_str_eq(expected, json);
+        cjose_get_dealloc()(json);
+
+        // and so is the private key
+        snprintf(expected, sizeof(expected), "{\"kty\":\"OKP\",\"crv\":\"%s\",\"x\":\"%s\",\"d\":\"%s\"}", keys[i].name, keys[i].x,
+                 keys[i].d);
+        json = cjose_jwk_to_json(jwk, true, &err);
+        ck_assert_msg(NULL != json, "%s: a private key that no provider holds was not exported: %s", keys[i].name, err.message);
+        ck_assert_str_eq(expected, json);
+        cjose_get_dealloc()(json);
+
+        cjose_jwk_release(jwk);
+    }
+
+    OSSL_PROVIDER_unload(none);
+    OSSL_LIB_CTX_free(libctx);
 }
 END_TEST
 
@@ -3655,6 +3760,7 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_to_json_ec);
     tcase_add_test(tc_jwk, test_cjose_jwk_to_json_rsa);
     tcase_add_test(tc_jwk, test_cjose_jwk_to_json_okp);
+    tcase_add_test(tc_jwk, test_cjose_jwk_to_json_okp_legacy_key);
     tcase_add_test(tc_jwk, test_cjose_jwk_OKP_import_export);
     tcase_add_test(tc_jwk, test_cjose_jwk_OKP_import_invalid);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_json_valid);
