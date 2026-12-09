@@ -5,7 +5,7 @@
 
 ### Fix
 
-* An EC or OKP JWK member of a fixed size, "x", "y" and "d", is held to that size once it is decoded. Its length was checked in base64url characters only, and the decoder stops at the first "=" wherever it is, so a value of the right length that carries a "=" before its end decoded to fewer octets than the member holds, or to none: an OKP "d" that begins with one was read as absent and the key imported as a public one, and an EC "d" cut short by one imported as a private key with a different value ([#203](https://github.com/cisco/cjose/pull/203))
+* An EC or OKP JWK member of a fixed size, "x", "y" and "d", is held to that size once it is decoded. Its length was checked in base64url characters only, and the decoder stops at the first "=" wherever it is, so a value of the right length that carries a "=" before its end decoded to fewer octets than the member holds, or to none: an OKP "d" that begins with one was read as absent and the key imported as a public one, and an EC "d" cut short by one imported as a private key with a different value ([c4a1e51d2bee5d25c5def975e62b4b025c09b43e](https://github.com/cisco/cjose/commit/c4a1e51d2bee5d25c5def975e62b4b025c09b43e))
 
 ### Compatibility
 
