@@ -1187,6 +1187,43 @@ static cjose_jwk_t *_cjose_jwk_OKP_new(cjose_jwk_okp_curve crv, EVP_PKEY *pkey, 
     return jwk;
 }
 
+// Copies the raw private or public key of an OKP key, which has the fixed
+// size of its curve, into a buffer of that size.
+//
+// A key that a provider holds is read as a parameter, which copies it into
+// the buffer and nowhere else. EVP_PKEY_get_raw_private_key and
+// EVP_PKEY_get_raw_public_key have OpenSSL export such a key into a parameter
+// block of its own first; OpenSSL before 4.0 frees that block without
+// clearing it, and OpenSSL 3.0.0 and 3.0.1 put the private key in it when
+// only the public key is asked for.
+//
+// A key that no provider holds is a legacy key, which is what OpenSSL makes
+// of these key types when an ENGINE implements them. It has no parameters to
+// read, and the raw key calls copy from the key itself there, with no block
+// in between.
+static bool _cjose_jwk_okp_get_raw_key(const EVP_PKEY *key, bool priv, uint8_t *buffer, size_t size, cjose_err *err)
+{
+    size_t len = 0;
+    int rc = 0;
+
+    if (NULL != EVP_PKEY_get0_provider(key))
+    {
+        rc = EVP_PKEY_get_octet_string_param(key, priv ? OSSL_PKEY_PARAM_PRIV_KEY : OSSL_PKEY_PARAM_PUB_KEY, buffer, size, &len);
+    }
+    else
+    {
+        len = size;
+        rc = priv ? EVP_PKEY_get_raw_private_key(key, buffer, &len) : EVP_PKEY_get_raw_public_key(key, buffer, &len);
+    }
+    if (1 != rc || len != size)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
+        return false;
+    }
+
+    return true;
+}
+
 static void _cjose_jwk_OKP_free(cjose_jwk_t *jwk)
 {
     okp_keydata *keydata = (okp_keydata *)jwk->keydata;
@@ -1231,13 +1268,8 @@ static bool _cjose_jwk_OKP_public_fields(const cjose_jwk_t *jwk, json_t *json, c
         CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto _okp_to_string_cleanup;
     }
-    // read the parameter itself, as for the private key below: OpenSSL 3.0.0
-    // and 3.0.1 put the private key in the block that
-    // EVP_PKEY_get_raw_public_key has the key exported into as well
-    len = 0;
-    if (1 != EVP_PKEY_get_octet_string_param(keydata->key, OSSL_PKEY_PARAM_PUB_KEY, buffer, numsize, &len) || len != numsize)
+    if (!_cjose_jwk_okp_get_raw_key(keydata->key, false, buffer, numsize, err))
     {
-        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
         goto _okp_to_string_cleanup;
     }
 
@@ -1269,10 +1301,8 @@ static bool _cjose_jwk_OKP_private_fields(const cjose_jwk_t *jwk, json_t *json, 
     okp_keydata *keydata = (okp_keydata *)jwk->keydata;
     uint8_t *buffer = NULL;
     char *b64u = NULL;
-    size_t len = 0;
     size_t b64u_len = 0;
     json_t *field = NULL;
-    int rc = 0;
     bool result = false;
 
     // the raw private key has the fixed size of the curve
@@ -1291,18 +1321,8 @@ static bool _cjose_jwk_OKP_private_fields(const cjose_jwk_t *jwk, json_t *json, 
         goto _okp_to_string_cleanup;
     }
 
-    // read the parameter itself: EVP_PKEY_get_raw_private_key has the key
-    // exported into a parameter block of OpenSSL's own first, which OpenSSL
-    // before 4.0 frees without clearing it
-    rc = EVP_PKEY_get_octet_string_param(keydata->key, OSSL_PKEY_PARAM_PRIV_KEY, buffer, numsize, &len);
-    if (1 != rc)
+    if (!_cjose_jwk_okp_get_raw_key(keydata->key, true, buffer, numsize, err))
     {
-        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
-        goto _okp_to_string_cleanup;
-    }
-    if (len != numsize)
-    {
-        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
         goto _okp_to_string_cleanup;
     }
 
@@ -1673,7 +1693,6 @@ cjose_jwk_t *cjose_jwk_create_OKP_spec(const cjose_jwk_okp_keyspec *spec, cjose_
     cjose_jwk_t *jwk = NULL;
     EVP_PKEY *pkey = NULL;
     uint8_t *pub = NULL;
-    size_t pub_len = 0;
 
     if (!spec)
     {
@@ -1724,13 +1743,8 @@ cjose_jwk_t *cjose_jwk_create_OKP_spec(const cjose_jwk_okp_keyspec *spec, cjose_
                 CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
                 goto create_OKP_spec_cleanup;
             }
-            // read as a parameter: EVP_PKEY_get_raw_public_key has the key
-            // exported into a block that OpenSSL 3.0.0 and 3.0.1 put the
-            // private key in too, and free without clearing it
-            pub_len = 0;
-            if (1 != EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, numsize, &pub_len) || pub_len != numsize)
+            if (!_cjose_jwk_okp_get_raw_key(pkey, false, pub, numsize, err))
             {
-                CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
                 goto create_OKP_spec_cleanup;
             }
             if (0 != cjose_const_memcmp(pub, spec->x, numsize))
