@@ -2332,6 +2332,58 @@ END_TEST
 
 #endif // HAVE_ML_DSA
 
+START_TEST(test_cjose_jws_b64_false_refused)
+{
+    // RFC 7797: a "b64" of false carries the payload unencoded, which cjose
+    // does not implement; the payload was decoded as if it were encoded and,
+    // the signing input being the same either way, the JWS verified with the
+    // wrong plaintext
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_COMMON_OCT, strlen(JWK_COMMON_OCT), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_HS256, &err));
+    static const char *refused[] = { "false", "\"false\"", "0", "null" };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+    {
+        ck_assert(cjose_header_set_raw(hdr, CJOSE_HDR_B64, refused[i], &err));
+        memset(&err, 0, sizeof(err));
+        ck_assert_msg(NULL == cjose_jws_sign(jwk, hdr, plain, sizeof(plain) - 1, &err), "cjose_jws_sign accepted \"b64\": %s",
+                      refused[i]);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+    }
+
+    // the default, true, may be given
+    ck_assert(cjose_header_set_raw(hdr, CJOSE_HDR_B64, "true", &err));
+    cjose_jws_t *jws = cjose_jws_sign(jwk, hdr, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jws, "cjose_jws_sign refused \"b64\": true: %s", err.message);
+    ck_assert(cjose_jws_verify(jws, jwk, &err));
+    cjose_jws_release(jws);
+
+    // {"alg":"HS256","b64":false} over the unencoded payload "AAAA", signed
+    // with the oct key ZMpktzGq1g6_r4fKVdnx9OaYr4HjxPjIs7l7SwAsgsg and without
+    // the "crit" that RFC 7797 section 6 lets a closed system omit; this
+    // verified and handed out the three zero octets "AAAA" decodes to
+    static const char *JWS_B64_FALSE = "eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2V9.AAAA.8Ycilgyu7imjRECWb118QkOCqO4vGMOLVtFtkOQIVm0";
+    memset(&err, 0, sizeof(err));
+    ck_assert_msg(NULL == cjose_jws_import(JWS_B64_FALSE, strlen(JWS_B64_FALSE), &err), "cjose_jws_import accepted \"b64\": false");
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+
+    // {"alg":"none","b64":false}: not with the parse-only import of "none" either
+    static const char *JWS_NONE_B64_FALSE = "eyJhbGciOiJub25lIiwiYjY0IjpmYWxzZX0.AAAA.";
+    memset(&err, 0, sizeof(err));
+    ck_assert_msg(NULL == cjose_jws_import(JWS_NONE_B64_FALSE, strlen(JWS_NONE_B64_FALSE), &err),
+                  "cjose_jws_import accepted \"b64\": false beside \"alg\": \"none\"");
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+
+    cjose_header_release(hdr);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
 Suite *cjose_jws_suite(void)
 {
     Suite *suite = suite_create("jws");
@@ -2369,6 +2421,7 @@ Suite *cjose_jws_suite(void)
     tcase_add_test(tc_jws, test_cjose_jws_verify_ps_sig_bad_length);
     tcase_add_test(tc_jws, test_cjose_jws_verify_ec_sig_bad_length);
     tcase_add_test(tc_jws, test_cjose_jws_crit_refused);
+    tcase_add_test(tc_jws, test_cjose_jws_b64_false_refused);
 #ifdef HAVE_ML_DSA
     tcase_add_test(tc_jws, test_cjose_jws_ml_dsa_rfc9964_vectors);
     tcase_add_test(tc_jws, test_cjose_jws_ml_dsa_self_sign_self_verify);

@@ -89,6 +89,23 @@ static bool _cjose_jws_build_hdr(cjose_jws_t *jws, cjose_header_t *header, cjose
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// RFC 7797 section 3: a "b64" of false means the payload is carried and signed
+// unencoded, which is not implemented: the payload would be base64url-decoded
+// as if it were encoded, and its signature, which is over the same signing
+// input either way, would verify and hand out the wrong plaintext. Only the
+// default, true, is accepted; the parameter is refused as any other value.
+static bool _cjose_jws_validate_b64(const cjose_jws_t *jws, cjose_err *err)
+{
+    json_t *b64 = json_object_get(jws->hdr, CJOSE_HDR_B64);
+    if (NULL != b64 && !json_is_true(b64))
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        return false;
+    }
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // the rules a JWS header is held to whatever its "alg" is. They are apart
 // from the selection of an algorithm below because a header whose "alg" is
 // "none" selects none and is held to them all the same: a rule that is added
@@ -97,7 +114,7 @@ static bool _cjose_jws_validate_hdr_rules(const cjose_jws_t *jws, cjose_err *err
 {
     cjose_header_t *headers[] = { (cjose_header_t *)jws->hdr };
 
-    return _cjose_header_validate_crit(headers, sizeof(headers) / sizeof(headers[0]), err);
+    return _cjose_header_validate_crit(headers, sizeof(headers) / sizeof(headers[0]), err) && _cjose_jws_validate_b64(jws, err);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
