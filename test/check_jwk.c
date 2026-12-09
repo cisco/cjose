@@ -4,7 +4,9 @@
 
 #include "check_cjose.h"
 
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <openssl/evp.h>
 #include <jansson.h>
 #include <check.h>
@@ -2495,6 +2497,360 @@ START_TEST(test_cjose_jwk_hkdf)
 }
 END_TEST
 
+// allocators that remember the blocks they hand out and look into each one as
+// it is freed: the keys of the test below have private members made of one
+// octet value, so a run of that value in a block on its way out is private key
+// material that was not wiped. A block from before the allocators were
+// installed is passed on as it is
+#define WIPE_MARKER 0xA5
+#define WIPE_RUN 16
+#define WIPE_BLOCKS 4096
+
+static struct
+{
+    void *ptr;
+    size_t len;
+} _wipe_blocks[WIPE_BLOCKS];
+static bool _wipe_tracking = false;
+static size_t _wipe_tracked = 0;
+static size_t _wipe_untracked = 0;
+static size_t _wipe_unwiped = 0;
+static size_t _wipe_unwiped_len = 0;
+
+static void *_wipe_alloc(size_t len)
+{
+    // zeroed, so that what an earlier owner left in the memory is not taken
+    // for something the owner of this block put there
+    void *ptr = calloc(1, len > 0 ? len : 1);
+    if (NULL != ptr && _wipe_tracking)
+    {
+        size_t i = 0;
+        while (i < WIPE_BLOCKS && NULL != _wipe_blocks[i].ptr)
+        {
+            i++;
+        }
+        if (i < WIPE_BLOCKS)
+        {
+            _wipe_blocks[i].ptr = ptr;
+            _wipe_blocks[i].len = len;
+            _wipe_tracked++;
+        }
+        else
+        {
+            _wipe_untracked++;
+        }
+    }
+    return ptr;
+}
+
+static size_t _wipe_find(const void *ptr)
+{
+    size_t i = 0;
+    while (i < WIPE_BLOCKS && _wipe_blocks[i].ptr != ptr)
+    {
+        i++;
+    }
+    return i;
+}
+
+static void _wipe_dealloc(void *ptr)
+{
+    const size_t found = (NULL != ptr) ? _wipe_find(ptr) : WIPE_BLOCKS;
+    if (found < WIPE_BLOCKS)
+    {
+        const size_t len = _wipe_blocks[found].len;
+        size_t run = 0;
+        for (size_t i = 0; i < len; i++)
+        {
+            run = (WIPE_MARKER == ((const uint8_t *)ptr)[i]) ? run + 1 : 0;
+            if (WIPE_RUN == run)
+            {
+                if (0 == _wipe_unwiped)
+                {
+                    _wipe_unwiped_len = len;
+                }
+                _wipe_unwiped++;
+                break;
+            }
+        }
+        _wipe_blocks[found].ptr = NULL;
+        _wipe_blocks[found].len = 0;
+    }
+    free(ptr);
+}
+
+static void *_wipe_realloc(void *ptr, size_t len)
+{
+    if (NULL == ptr)
+    {
+        return _wipe_alloc(len);
+    }
+    const size_t found = _wipe_find(ptr);
+    if (WIPE_BLOCKS == found)
+    {
+        return realloc(ptr, len);
+    }
+    // a block that moves leaves its contents behind: move it by hand, so that
+    // the old block is looked into like any other
+    void *moved = _wipe_alloc(len);
+    if (NULL != moved)
+    {
+        memcpy(moved, ptr, _wipe_blocks[found].len < len ? _wipe_blocks[found].len : len);
+        _wipe_dealloc(ptr);
+    }
+    return moved;
+}
+
+// imports the JWK, and exports and releases the key if there is one, with
+// those allocators in place; returns the number of blocks that were freed with
+// the marker in them, and reports whether the key was imported and exported
+static size_t _wipe_import(const char *json, bool *imported)
+{
+    cjose_err err;
+
+    memset(_wipe_blocks, 0, sizeof(_wipe_blocks));
+    _wipe_tracked = 0;
+    _wipe_untracked = 0;
+    _wipe_unwiped = 0;
+    _wipe_unwiped_len = 0;
+
+    cjose_set_alloc_funcs(_wipe_alloc, _wipe_realloc, _wipe_dealloc);
+    _wipe_tracking = true;
+    cjose_jwk_t *jwk = cjose_jwk_import(json, strlen(json), &err);
+    *imported = false;
+    if (NULL != jwk)
+    {
+        // imported means all of it: a key that cannot be exported has not
+        // been through the export either
+        char *out = cjose_jwk_to_json(jwk, true, &err);
+        if (NULL != out)
+        {
+            *imported = true;
+            _cjose_cleanse_dealloc(out, strlen(out));
+        }
+        cjose_jwk_release(jwk);
+    }
+    _wipe_tracking = false;
+    // back to the defaults before anything is asserted
+    cjose_set_alloc_funcs(NULL, NULL, NULL);
+
+    return _wipe_unwiped;
+}
+
+// base64url of len octets of the marker, behind lead octets of zero
+static char *_wipe_member(size_t lead, size_t len)
+{
+    cjose_err err;
+    uint8_t raw[2048];
+    char *b64u = NULL;
+    size_t b64u_len = 0;
+
+    ck_assert(lead + len <= sizeof(raw));
+    memset(raw, 0, lead);
+    memset(raw + lead, WIPE_MARKER, len);
+    ck_assert(cjose_base64url_encode(raw, lead + len, &b64u, &b64u_len, &err));
+    return b64u;
+}
+
+// the octets of a private key are wiped before the memory that held them is
+// released, and that goes for the copies that are made of them while a key is
+// built or exported as much as for the key itself. This is about the octets:
+// the base64url text of a member in the JSON is another matter, which Jansson
+// holds and frees in its own way
+START_TEST(test_cjose_jwk_private_key_wiped)
+{
+    cjose_err err;
+    char json[8192];
+    bool imported = false;
+    size_t unwiped = 0;
+
+    // what OpenSSL frees is seen only if it allocates through the allocators
+    // of this test (see main() in check_cjose.c), and without that the part
+    // of what follows that is about OpenSSL means nothing
+    memset(_wipe_blocks, 0, sizeof(_wipe_blocks));
+    _wipe_tracked = 0;
+    cjose_set_alloc_funcs(_wipe_alloc, _wipe_realloc, _wipe_dealloc);
+    _wipe_tracking = true;
+    void *probe = OPENSSL_malloc(1);
+    _wipe_tracking = false;
+    const bool routed = (1 == _wipe_tracked);
+    OPENSSL_free(probe);
+    cjose_set_alloc_funcs(NULL, NULL, NULL);
+#if defined(__s390__)
+    // on s390x, OpenSSL 3.2 and a number of releases after it allocate while
+    // the library is being loaded: OPENSSL_cpuid_setup registers an atexit
+    // handler for the crypto card device. They take no allocators from anyone
+    // after that, so there is nothing main() can do about it. What cjose
+    // frees is still looked into there, what OpenSSL frees is not
+    (void)routed;
+#else
+    ck_assert_msg(routed, "OpenSSL does not allocate through the allocators of the test");
+#endif
+
+    // EC: "d" on its own, the public key is derived from it
+    static const struct
+    {
+        const char *crv;
+        size_t lead;
+        size_t len;
+    } ec[] = { { "P-256", 0, 32 }, { "P-384", 0, 48 }, { "P-521", 1, 65 }, { "secp256k1", 0, 32 } };
+    for (size_t i = 0; i < sizeof(ec) / sizeof(ec[0]); i++)
+    {
+        char *d = _wipe_member(ec[i].lead, ec[i].len);
+        snprintf(json, sizeof(json), "{\"kty\":\"EC\",\"crv\":\"%s\",\"d\":\"%s\"}", ec[i].crv, d);
+        cjose_get_dealloc()(d);
+        unwiped = _wipe_import(json, &imported);
+        ck_assert_msg(imported, "the %s key was refused", ec[i].crv);
+        ck_assert(0 < _wipe_tracked && 0 == _wipe_untracked);
+        ck_assert_msg(0 == unwiped, "EC %s: %d freed block(s) held the private key, the first one %d octets long", ec[i].crv,
+                      (int)unwiped, (int)_wipe_unwiped_len);
+    }
+
+    // OKP: the key is made from a specification, which gives it its "x"
+    static const struct
+    {
+        const char *name;
+        cjose_jwk_okp_curve crv;
+        size_t len;
+    } okp[] = { { "Ed25519", CJOSE_JWK_OKP_ED25519, 32 },
+                { "Ed448", CJOSE_JWK_OKP_ED448, 57 },
+                { "X25519", CJOSE_JWK_OKP_X25519, 32 },
+                { "X448", CJOSE_JWK_OKP_X448, 56 } };
+    for (size_t i = 0; i < sizeof(okp) / sizeof(okp[0]); i++)
+    {
+        uint8_t d[64];
+        memset(d, WIPE_MARKER, sizeof(d));
+        cjose_jwk_okp_keyspec spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.crv = okp[i].crv;
+        spec.d = d;
+        spec.dlen = okp[i].len;
+        cjose_jwk_t *jwk = cjose_jwk_create_OKP_spec(&spec, &err);
+        ck_assert_msg(NULL != jwk, "cjose_jwk_create_OKP_spec failed for %s: %s", okp[i].name, err.message);
+        char *str = cjose_jwk_to_json(jwk, true, &err);
+        ck_assert(NULL != str && strlen(str) < sizeof(json));
+        memcpy(json, str, strlen(str) + 1);
+        _cjose_cleanse_dealloc(str, strlen(str));
+        cjose_jwk_release(jwk);
+
+        unwiped = _wipe_import(json, &imported);
+        ck_assert_msg(imported, "the %s key was refused", okp[i].name);
+        ck_assert(0 < _wipe_tracked && 0 == _wipe_untracked);
+        ck_assert_msg(0 == unwiped, "OKP %s: %d freed block(s) held the private key, the first one %d octets long", okp[i].name,
+                      (int)unwiped, (int)_wipe_unwiped_len);
+    }
+
+    // RSA: the public members of a real key, and every private member the
+    // marker. OpenSSL takes the members as they come
+    {
+        static const char *const members[] = { "d", "p", "q", "dp", "dq", "qi" };
+        cjose_jwk_t *rsa = cjose_jwk_create_RSA_random(2048, NULL, 0, &err);
+        ck_assert_msg(NULL != rsa, "cjose_jwk_create_RSA_random failed: %s", err.message);
+        char *str = cjose_jwk_to_json(rsa, false, &err);
+        ck_assert(NULL != str);
+        json_t *obj = json_loads(str, 0, NULL);
+        ck_assert(NULL != obj);
+        cjose_get_dealloc()(str);
+        cjose_jwk_release(rsa);
+
+        // "d" alone, "d" with the factors, and the complete set
+        static const size_t counts[] = { 1, 3, 6 };
+        for (size_t c = 0; c < sizeof(counts) / sizeof(counts[0]); c++)
+        {
+            for (size_t m = 0; m < counts[c]; m++)
+            {
+                char *value = _wipe_member(0, 0 == m ? 255 : 127);
+                ck_assert(0 == json_object_set_new(obj, members[m], json_string(value)));
+                cjose_get_dealloc()(value);
+            }
+            str = json_dumps(obj, JSON_COMPACT);
+            ck_assert(NULL != str && strlen(str) < sizeof(json));
+            memcpy(json, str, strlen(str) + 1);
+            cjose_get_dealloc()(str);
+
+            unwiped = _wipe_import(json, &imported);
+            ck_assert_msg(imported, "the RSA key with %d private member(s) was refused", (int)counts[c]);
+            ck_assert(0 < _wipe_tracked && 0 == _wipe_untracked);
+            ck_assert_msg(0 == unwiped, "RSA with %d private member(s): %d freed block(s) held them, the first one %d octets long",
+                          (int)counts[c], (int)unwiped, (int)_wipe_unwiped_len);
+        }
+
+        // and a key that is given up on after its members were handed over:
+        // a "d" of a size OpenSSL does not make a key of. Whether a given
+        // OpenSSL refuses it or not, nothing of it may be left behind
+        {
+            char *value = _wipe_member(0, 2048);
+            ck_assert(0 == json_object_set_new(obj, "d", json_string(value)));
+            cjose_get_dealloc()(value);
+            str = json_dumps(obj, JSON_COMPACT);
+            ck_assert(NULL != str && strlen(str) < sizeof(json));
+            memcpy(json, str, strlen(str) + 1);
+            cjose_get_dealloc()(str);
+
+            unwiped = _wipe_import(json, &imported);
+            ck_assert(0 < _wipe_tracked && 0 == _wipe_untracked);
+            ck_assert_msg(0 == unwiped, "RSA with a d of 2048 octets: %d freed block(s) held it, the first one %d octets long",
+                          (int)unwiped, (int)_wipe_unwiped_len);
+        }
+        json_decref(obj);
+    }
+
+#ifdef HAVE_ML_DSA
+    // AKP: the seed is the private key
+    {
+        uint8_t seed[32];
+        memset(seed, WIPE_MARKER, sizeof(seed));
+        cjose_jwk_akp_keyspec spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.alg = CJOSE_JWK_AKP_ML_DSA_44;
+        spec.priv = seed;
+        spec.privlen = sizeof(seed);
+        cjose_jwk_t *jwk = cjose_jwk_create_AKP_spec(&spec, &err);
+        ck_assert_msg(NULL != jwk, "cjose_jwk_create_AKP_spec failed: %s", err.message);
+        char *str = cjose_jwk_to_json(jwk, true, &err);
+        ck_assert(NULL != str && strlen(str) < sizeof(json));
+        memcpy(json, str, strlen(str) + 1);
+        _cjose_cleanse_dealloc(str, strlen(str));
+        cjose_jwk_release(jwk);
+
+        unwiped = _wipe_import(json, &imported);
+        ck_assert_msg(imported, "the ML-DSA-44 key was refused");
+        ck_assert(0 < _wipe_tracked && 0 == _wipe_untracked);
+        ck_assert_msg(0 == unwiped, "ML-DSA-44: %d freed block(s) held the seed, the first one %d octets long", (int)unwiped,
+                      (int)_wipe_unwiped_len);
+    }
+#endif
+
+    // oct: the key is the octets
+    {
+        char *k = _wipe_member(0, 32);
+        snprintf(json, sizeof(json), "{\"kty\":\"oct\",\"k\":\"%s\"}", k);
+        cjose_get_dealloc()(k);
+        unwiped = _wipe_import(json, &imported);
+        ck_assert_msg(imported, "the oct key was refused");
+        ck_assert(0 < _wipe_tracked && 0 == _wipe_untracked);
+        ck_assert_msg(0 == unwiped, "oct: %d freed block(s) held the key, the first one %d octets long", (int)unwiped,
+                      (int)_wipe_unwiped_len);
+    }
+
+    // a private member the decoder gives up on, after it has decoded most of
+    // it: on a character outside the alphabet, on one of the other alphabet,
+    // and on a single character in front of the padding
+    static const char *const tails[] = { "!A", "+A", "A=" };
+    for (size_t i = 0; i < sizeof(tails) / sizeof(tails[0]); i++)
+    {
+        char *k = _wipe_member(0, 30);
+        snprintf(json, sizeof(json), "{\"kty\":\"oct\",\"k\":\"%s%s\"}", k, tails[i]);
+        cjose_get_dealloc()(k);
+        unwiped = _wipe_import(json, &imported);
+        ck_assert_msg(!imported, "an oct key that ends in \"%s\" was accepted", tails[i]);
+        ck_assert(0 < _wipe_tracked && 0 == _wipe_untracked);
+        ck_assert_msg(0 == unwiped, "oct key that ends in \"%s\": %d freed block(s) held what was decoded of it", tails[i],
+                      (int)unwiped);
+    }
+}
+END_TEST
+
 START_TEST(test_cjose_jwk_get_and_set_kid)
 {
     cjose_err err;
@@ -3316,6 +3672,7 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_EC_import_with_priv_export_with_pub);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_EC_public_private_mismatch);
     tcase_add_test(tc_jwk, test_cjose_jwk_hkdf);
+    tcase_add_test(tc_jwk, test_cjose_jwk_private_key_wiped);
     tcase_add_test(tc_jwk, test_cjose_jwk_get_and_set_kid);
 #ifdef HAVE_ML_DSA
     tcase_add_test(tc_jwk, test_cjose_jwk_akp_rfc9964_vectors);
