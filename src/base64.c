@@ -98,6 +98,20 @@ _cjose_base64_decode_impl(const char *input, size_t inlen, uint8_t **output, siz
         val = input[idx];
         if ('=' == val)
         {
+            // padding ends the data, so nothing but padding may follow it:
+            // RFC 4648 section 3.3 has a pad character before the end of the
+            // data rejected like any other character outside the alphabet.
+            // Stopping here without looking at the rest let whatever came
+            // after the first '=' pass as if it were not there
+            while (inlen > idx && '=' == input[idx])
+            {
+                idx++;
+            }
+            if (inlen > idx)
+            {
+                CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+                goto b64_decode_failed;
+            }
             break;
         }
         else if (url && ('+' == val || '/' == val))

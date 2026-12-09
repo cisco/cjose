@@ -1,7 +1,9 @@
 
 #include "check_cjose.h"
 
+#include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 #include <check.h>
 #include <cjose/base64.h>
 #include <cjose/util.h>
@@ -413,6 +415,81 @@ START_TEST(test_cjose_base64url_decode)
 }
 END_TEST
 
+// RFC 4648 section 3.3: a pad character before the end of the data is rejected
+// like any other character outside the alphabet. Both decoders stopped at the
+// first '=' without looking at what followed it
+START_TEST(test_cjose_base64_decode_data_after_padding)
+{
+    cjose_err err;
+    uint8_t *output = NULL;
+    size_t outlen = 0;
+
+    // every one of these decoded to the octets in front of the first '=',
+    // which for the last three is none at all
+    static const char *const refused[] = { "QUJD=REV", "QUJD=RE",  "QUJD=RE=", "QUJD==REVG", "QUI=QUJD", "QQ==QUJD",
+                                           "QQ=B",     "QUJD=A==", "=QUJ",     "=QUJDQQ",    "==QUJDQQ" };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+    {
+        const size_t inlen = strlen(refused[i]);
+
+        output = NULL;
+        outlen = 0;
+        memset(&err, 0, sizeof(err));
+        ck_assert_msg(!cjose_base64url_decode(refused[i], inlen, &output, &outlen, &err), "base64url accepted \"%s\"", refused[i]);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        ck_assert(NULL == output);
+        ck_assert(0 == outlen);
+
+        // the base64 decoder takes a multiple of four characters only and
+        // refused the others for that already
+        output = NULL;
+        outlen = 0;
+        memset(&err, 0, sizeof(err));
+        ck_assert_msg(!cjose_base64_decode(refused[i], inlen, &output, &outlen, &err), "base64 accepted \"%s\"", refused[i]);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        ck_assert(NULL == output);
+        ck_assert(0 == outlen);
+    }
+
+    // padding at the end is what it was: the amount the encoding calls for,
+    // more than that, or none where base64url leaves it out
+    static const struct
+    {
+        const char *input;
+        const char *output;
+        bool base64;
+    } accepted[] = {
+        { "QUJD", "ABC", true },      { "QUI=", "AB", true },        { "QQ==", "A", true }, { "QUI", "AB", false },
+        { "QQ", "A", false },         { "QUJD====", "ABC", true },   { "QQ=", "A", false }, { "QUI=====", "AB", true },
+        { "QUJDQQ==", "ABCA", true }, { "QUJDQUI=", "ABCAB", true }, { "====", "", true },  { "==", "", false },
+    };
+    for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++)
+    {
+        const size_t inlen = strlen(accepted[i].input);
+        const size_t expected = strlen(accepted[i].output);
+
+        output = NULL;
+        outlen = 0;
+        ck_assert_msg(cjose_base64url_decode(accepted[i].input, inlen, &output, &outlen, &err), "base64url refused \"%s\"",
+                      accepted[i].input);
+        ck_assert_uint_eq(expected, outlen);
+        ck_assert(0 == memcmp(accepted[i].output, output, expected));
+        cjose_get_dealloc()(output);
+
+        output = NULL;
+        outlen = 0;
+        ck_assert_msg(accepted[i].base64 == cjose_base64_decode(accepted[i].input, inlen, &output, &outlen, &err),
+                      "base64 did not treat \"%s\" as before", accepted[i].input);
+        if (accepted[i].base64)
+        {
+            ck_assert_uint_eq(expected, outlen);
+            ck_assert(0 == memcmp(accepted[i].output, output, expected));
+            cjose_get_dealloc()(output);
+        }
+    }
+}
+END_TEST
+
 Suite *cjose_base64_suite(void)
 {
     Suite *suite = suite_create("base64");
@@ -422,6 +499,7 @@ Suite *cjose_base64_suite(void)
     tcase_add_test(tc_b64, test_cjose_base64url_encode);
     tcase_add_test(tc_b64, test_cjose_base64_decode);
     tcase_add_test(tc_b64, test_cjose_base64url_decode);
+    tcase_add_test(tc_b64, test_cjose_base64_decode_data_after_padding);
     suite_add_tcase(suite, tc_b64);
 
     return suite;

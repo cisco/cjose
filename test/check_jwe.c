@@ -1252,6 +1252,110 @@ START_TEST(test_cjose_jwe_import_export_compare)
 }
 END_TEST
 
+// the five segments of a compact JWE go through the base64url decoder, which
+// stopped at the first '=' and did not look at what followed: an initialization
+// vector, a ciphertext or an authentication tag with anything behind a '=' was
+// taken for the one in front of it, and the JWE decrypted. A header parameter
+// that is base64url, such as "apu", was read the same way
+START_TEST(test_cjose_jwe_import_data_after_padding)
+{
+    cjose_err err;
+    static const char *PLAIN = "data after padding";
+    static const char *const seg_name[] = { "header", "encrypted key", "initialization vector", "ciphertext", "tag" };
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_OCT_32, strlen(JWK_OCT_32), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(NULL != hdr);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_DIR, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A256GCM, &err));
+    cjose_jwe_t *jwe = cjose_jwe_encrypt(jwk, hdr, (const uint8_t *)PLAIN, strlen(PLAIN), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed: %s", err.message);
+    char *compact = cjose_jwe_export(jwe, &err);
+    ck_assert(NULL != compact);
+
+    const size_t len = strlen(compact);
+    size_t seg_end[5];
+    size_t nseg = 0;
+    for (size_t i = 0; i < len; i++)
+    {
+        if ('.' == compact[i])
+        {
+            ck_assert(nseg < 4);
+            seg_end[nseg++] = i;
+        }
+    }
+    ck_assert(4 == nseg);
+    seg_end[nseg++] = len;
+
+    for (size_t s = 0; s < nseg; s++)
+    {
+        // a '=' and one or two more characters behind the segment; a length of
+        // one more than a multiple of four is refused whatever it holds
+        const size_t seg_len = seg_end[s] - (0 == s ? 0 : seg_end[s - 1] + 1);
+        const char *tail = (1 != (seg_len + 2) % 4) ? "=A" : "=AA";
+        char *changed = (char *)malloc(len + strlen(tail) + 1);
+        ck_assert(NULL != changed);
+        memcpy(changed, compact, seg_end[s]);
+        memcpy(changed + seg_end[s], tail, strlen(tail));
+        memcpy(changed + seg_end[s] + strlen(tail), compact + seg_end[s], len - seg_end[s] + 1);
+
+        memset(&err, 0, sizeof(err));
+        cjose_jwe_t *bad = cjose_jwe_import(changed, strlen(changed), &err);
+        ck_assert_msg(NULL == bad, "a JWE whose %s has data after padding was imported: %s", seg_name[s], changed);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        free(changed);
+    }
+
+    // padding and nothing else behind the tag is tolerated as it was
+    char *padded = (char *)malloc(len + 3);
+    ck_assert(NULL != padded);
+    memcpy(padded, compact, len);
+    memcpy(padded + len, "==", 3);
+    cjose_jwe_t *same = cjose_jwe_import(padded, strlen(padded), &err);
+    ck_assert_msg(NULL != same, "a JWE with a padded tag was refused: %s", err.message);
+    size_t plain_len = 0;
+    uint8_t *plain = cjose_jwe_decrypt(same, jwk, &plain_len, &err);
+    ck_assert_msg(NULL != plain, "a JWE with a padded tag did not decrypt: %s", err.message);
+    ck_assert(strlen(PLAIN) == plain_len && 0 == memcmp(PLAIN, plain, plain_len));
+    cjose_get_dealloc()(plain);
+    cjose_jwe_release(same);
+    free(padded);
+
+    cjose_get_dealloc()(compact);
+    cjose_jwe_release(jwe);
+    cjose_header_release(hdr);
+    cjose_jwk_release(jwk);
+
+    // "apu" is decoded for the key derivation, on encryption as on decryption
+    cjose_jwk_t *ec = cjose_jwk_import(JWK_EC, strlen(JWK_EC), &err);
+    ck_assert_msg(NULL != ec, "cjose_jwk_import failed: %s", err.message);
+    static const char *const apu[] = { "QUJD=REV", "QUJDREVG" };
+    for (size_t i = 0; i < sizeof(apu) / sizeof(apu[0]); i++)
+    {
+        hdr = cjose_header_new(&err);
+        ck_assert(NULL != hdr);
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_ECDH_ES, &err));
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A256GCM, &err));
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_APU, apu[i], &err));
+        memset(&err, 0, sizeof(err));
+        jwe = cjose_jwe_encrypt(ec, hdr, (const uint8_t *)PLAIN, strlen(PLAIN), &err);
+        if (0 == i)
+        {
+            ck_assert_msg(NULL == jwe, "an \"apu\" with data after padding was accepted: %s", apu[i]);
+            ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        }
+        else
+        {
+            ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed with \"apu\" %s: %s", apu[i], err.message);
+            cjose_jwe_release(jwe);
+        }
+        cjose_header_release(hdr);
+    }
+    cjose_jwk_release(ec);
+}
+END_TEST
+
 START_TEST(test_cjose_jwe_import_invalid_serialization)
 {
     cjose_err err;
@@ -3472,6 +3576,7 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_with_bad_key);
     tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_with_bad_content);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_export_compare);
+    tcase_add_test(tc_jwe, test_cjose_jwe_import_data_after_padding);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_invalid_serialization);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_bad_params);
     tcase_add_test(tc_jwe, test_cjose_jwe_multiple_recipients);
