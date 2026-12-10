@@ -3142,6 +3142,113 @@ START_TEST(test_cjose_jwe_ecdh_es_private_epk)
 }
 END_TEST
 
+// RFC 7518 section 4.4: A128KW, A192KW and A256KW wrap with a key of 128, 192
+// and 256 bits. The size of the key alone chose the cipher, so that a key of
+// any of the three sizes encrypted and decrypted under any of the three names
+START_TEST(test_cjose_jwe_aes_kw_key_size)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    static const char *const algs[] = { CJOSE_HDR_ALG_A128KW, CJOSE_HDR_ALG_A192KW, CJOSE_HDR_ALG_A256KW };
+    const char *const keys[] = { JWK_OCT_16, JWK_OCT_24, JWK_OCT_32 };
+
+    for (size_t a = 0; a < 3; a++)
+    {
+        cjose_header_t *hdr = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, algs[a], &err));
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+
+        for (size_t k = 0; k < 3; k++)
+        {
+            cjose_jwk_t *jwk = cjose_jwk_import(keys[k], strlen(keys[k]), &err);
+            ck_assert(NULL != jwk);
+            memset(&err, 0, sizeof(err));
+            cjose_jwe_t *jwe = cjose_jwe_encrypt(jwk, hdr, plain, sizeof(plain) - 1, &err);
+            if (a != k)
+            {
+                ck_assert_msg(NULL == jwe, "%s encrypted with a key of %zu bits", algs[a], cjose_jwk_get_keysize(jwk, NULL));
+                ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+                cjose_jwk_release(jwk);
+                continue;
+            }
+            ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed (%s): %s", algs[a], err.message);
+            char *compact = cjose_jwe_export(jwe, &err);
+            ck_assert(NULL != compact);
+
+            // the key of the right size decrypts, one of another size is not
+            // tried, where the key wrap itself used to fail on it
+            _decrypt_plain_ok(compact, keys[k], plain, sizeof(plain) - 1);
+            _decrypt_expect(compact, keys[(k + 1) % 3], CJOSE_ERR_INVALID_ARG);
+            _decrypt_expect(compact, keys[(k + 2) % 3], CJOSE_ERR_INVALID_ARG);
+
+            cjose_get_dealloc()(compact);
+            cjose_jwe_release(jwe);
+            cjose_jwk_release(jwk);
+        }
+        cjose_header_release(hdr);
+    }
+
+    // wherever the "alg" is: in the per-recipient header and in the shared
+    // unprotected one the key of the size it names encrypts and no other
+    for (int shared = 0; shared < 2; shared++)
+    {
+        cjose_header_t *protected_header = cjose_header_new(&err);
+        ck_assert(cjose_header_set(protected_header, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+        cjose_header_t *alg_header = cjose_header_new(&err);
+        ck_assert(cjose_header_set(alg_header, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A192KW, &err));
+        for (size_t k = 0; k < 3; k++)
+        {
+            cjose_jwk_t *jwk = cjose_jwk_import(keys[k], strlen(keys[k]), &err);
+            ck_assert(NULL != jwk);
+            cjose_jwe_recipient_t recipient = { jwk, shared ? NULL : alg_header };
+            memset(&err, 0, sizeof(err));
+            cjose_jwe_t *jwe = cjose_jwe_encrypt_multi(&recipient, 1, protected_header, shared ? alg_header : NULL, plain,
+                                                       sizeof(plain) - 1, &err);
+            if (1 == k)
+            {
+                ck_assert_msg(NULL != jwe, "A192KW in the %s header did not encrypt with a key of 192 bits: %s",
+                              shared ? "shared" : "per-recipient", err.message);
+                cjose_jwe_release(jwe);
+            }
+            else
+            {
+                ck_assert_msg(NULL == jwe, "A192KW in the %s header encrypted with a key of %zu bits",
+                              shared ? "shared" : "per-recipient", cjose_jwk_get_keysize(jwk, NULL));
+                ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+            }
+            cjose_jwk_release(jwk);
+        }
+        cjose_header_release(alg_header);
+        cjose_header_release(protected_header);
+    }
+
+    // and the key is an oct key: one on P-256 has the 256 bits of A256KW
+    cjose_jwk_t *ec = cjose_jwk_import(JWK_EC, strlen(JWK_EC), &err);
+    ck_assert(NULL != ec);
+    ck_assert_int_eq(256, cjose_jwk_get_keysize(ec, &err));
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A256KW, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    memset(&err, 0, sizeof(err));
+    ck_assert_msg(NULL == cjose_jwe_encrypt(ec, hdr, plain, sizeof(plain) - 1, &err), "A256KW encrypted with an EC key");
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+    cjose_header_release(hdr);
+    cjose_jwk_release(ec);
+
+    // two JWEs that cjose made before the size was held to the name, A256KW
+    // with the key of 128 bits and A128KW with the one of 256 bits: the key
+    // that made them does not decrypt them any more
+    static const char *const A256KW_KEY_16
+        = "eyJhbGciOiAiQTI1NktXIiwgImVuYyI6ICJBMTI4R0NNIn0.ffmxcOqVTeuCXOfPY1RRe_EnXWv_X3FT.r7x2Mf5CBCzols2W._EnUrzINbkn6TAu0KwyK."
+          "fnoS4HsmXde2hTZ0LS9PuQ";
+    static const char *const A128KW_KEY_32
+        = "eyJhbGciOiAiQTEyOEtXIiwgImVuYyI6ICJBMjU2R0NNIn0.DBuKEOd59UEwc393MKRF1f8wQ7RbCIAXNUOs4v7lTmTKUQ8ZfnfdQg.QAQWTptCRM1wrknb."
+          "WD6r5SzfDVacle8TNTQJ.YtOfF53bEDpn_4Cv5YGogA";
+    _decrypt_expect(A256KW_KEY_16, JWK_OCT_16, CJOSE_ERR_INVALID_ARG);
+    _decrypt_expect(A128KW_KEY_32, JWK_OCT_32, CJOSE_ERR_INVALID_ARG);
+}
+END_TEST
+
 START_TEST(test_cjose_jwe_ecdh_es_okp_bad_params)
 {
     cjose_err err;
@@ -3868,6 +3975,7 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_okp_interop);
     tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_okp_bad_params);
     tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_private_epk);
+    tcase_add_test(tc_jwe, test_cjose_jwe_aes_kw_key_size);
     tcase_add_test(tc_jwe, test_cjose_jwe_pbes2_self_encrypt_self_decrypt);
     tcase_add_test(tc_jwe, test_cjose_jwe_pbes2_interop);
     tcase_add_test(tc_jwe, test_cjose_jwe_pbes2_bad_params);
