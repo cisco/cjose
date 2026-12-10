@@ -1144,9 +1144,29 @@ static bool _cjose_jws_validate_ec_key(const char *alg, const cjose_jwk_t *jwk, 
 
     ec_keydata *keydata = (ec_keydata *)jwk->keydata;
 
-    // RFC 8812 requires secp256k1 keys to be used only with ES256K and
-    // requires ES256K to use a secp256k1 key.
-    if ((strcmp(alg, CJOSE_HDR_ALG_ES256K) == 0) != (keydata->crv == CJOSE_JWK_EC_SECP_256K1))
+    // an ECDSA "alg" is defined with its curve as well as its digest: ES256
+    // with P-256, ES384 with P-384 and ES512 with P-521 (RFC 7518 section
+    // 3.4), and ES256K with secp256k1, which no other "alg" takes (RFC 8812
+    // sections 3.2 and 3.3)
+    bool valid = false;
+    if (strcmp(alg, CJOSE_HDR_ALG_ES256) == 0)
+    {
+        valid = (keydata->crv == CJOSE_JWK_EC_P_256);
+    }
+    else if (strcmp(alg, CJOSE_HDR_ALG_ES384) == 0)
+    {
+        valid = (keydata->crv == CJOSE_JWK_EC_P_384);
+    }
+    else if (strcmp(alg, CJOSE_HDR_ALG_ES512) == 0)
+    {
+        valid = (keydata->crv == CJOSE_JWK_EC_P_521);
+    }
+    else if (strcmp(alg, CJOSE_HDR_ALG_ES256K) == 0)
+    {
+        valid = (keydata->crv == CJOSE_JWK_EC_SECP_256K1);
+    }
+
+    if (!valid)
     {
         CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         return false;
