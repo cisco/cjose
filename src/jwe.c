@@ -255,7 +255,10 @@ static bool _cjose_jwe_malloc(size_t bytes, bool random, uint8_t **buffer, cjose
     {
         if (RAND_bytes_ex(NULL, *buffer, bytes, 0) != 1)
         {
+            // the caller holds the pointer and releases what it points to
+            // when it gives up, so it must not be left pointing at this
             cjose_get_dealloc()(*buffer);
+            *buffer = NULL;
             CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
             return false;
         }
@@ -2835,7 +2838,9 @@ void cjose_jwe_release(cjose_jwe_t *jwe)
     _cjose_dealloc_part(&jwe->enc_ct);
     _cjose_dealloc_part(&jwe->enc_auth_tag);
 
-    for (size_t i = 0; i < jwe->to_count; ++i)
+    // the number of recipients is set before they are allocated, and a JWE
+    // whose recipients could not be allocated is released as well
+    for (size_t i = 0; NULL != jwe->to && i < jwe->to_count; ++i)
     {
         json_decref(jwe->to[i].unprotected);
         _cjose_dealloc_part(&jwe->to[i].enc_key);
