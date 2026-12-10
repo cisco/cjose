@@ -793,6 +793,44 @@ static bool _cjose_jwe_aes_kw_unwrap(
     return result;
 }
 
+// the size in octets of the key encryption key that an AES Key Wrap "alg"
+// names (RFC 7518 section 4.4), 0 for any other
+static size_t _cjose_jwe_aes_kw_keylen(const char *alg)
+{
+    if (NULL == alg)
+    {
+        return 0;
+    }
+    if (0 == strcmp(alg, CJOSE_HDR_ALG_A128KW))
+    {
+        return 16;
+    }
+    if (0 == strcmp(alg, CJOSE_HDR_ALG_A192KW))
+    {
+        return 24;
+    }
+    if (0 == strcmp(alg, CJOSE_HDR_ALG_A256KW))
+    {
+        return 32;
+    }
+    return 0;
+}
+
+// the key encryption key of the AES Key Wrap algorithms is a symmetric key of
+// exactly the size the "alg" names
+static size_t _cjose_jwe_aes_kw_kek_len(_jwe_int_recipient_t *recipient, cjose_jwe_t *jwe, const cjose_jwk_t *jwk, cjose_err *err)
+{
+    const char *alg
+        = _cjose_jwe_get_from_headers(jwe->hdr, jwe->shared_hdr, (cjose_header_t *)recipient->unprotected, CJOSE_HDR_ALG);
+    const size_t kek_len = _cjose_jwe_aes_kw_keylen(alg);
+    if (0 == kek_len || CJOSE_JWK_KTY_OCT != jwk->kty || NULL == jwk->keydata || jwk->keysize != kek_len * 8)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        return 0;
+    }
+    return kek_len;
+}
+
 static bool _cjose_jwe_encrypt_ek_aes_kw(_jwe_int_recipient_t *recipient, cjose_jwe_t *jwe, const cjose_jwk_t *jwk, cjose_err *err)
 {
     if (NULL == jwe || NULL == jwk)
@@ -801,10 +839,10 @@ static bool _cjose_jwe_encrypt_ek_aes_kw(_jwe_int_recipient_t *recipient, cjose_
         return false;
     }
 
-    // jwk must be OCT
-    if (jwk->kty != CJOSE_JWK_KTY_OCT)
+    // jwk must be an oct key of the size the alg names
+    const size_t kek_len = _cjose_jwe_aes_kw_kek_len(recipient, jwe, jwk, err);
+    if (0 == kek_len)
     {
-        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         return false;
     }
 
@@ -820,8 +858,7 @@ static bool _cjose_jwe_encrypt_ek_aes_kw(_jwe_int_recipient_t *recipient, cjose_
         return false;
     }
 
-    if (!_cjose_jwe_aes_kw_wrap(jwk->keydata, jwk->keysize / 8, jwe->cek, jwe->cek_len, recipient->enc_key.raw,
-                                &recipient->enc_key.raw_len))
+    if (!_cjose_jwe_aes_kw_wrap(jwk->keydata, kek_len, jwe->cek, jwe->cek_len, recipient->enc_key.raw, &recipient->enc_key.raw_len))
     {
         CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
         return false;
@@ -838,10 +875,10 @@ static bool _cjose_jwe_decrypt_ek_aes_kw(_jwe_int_recipient_t *recipient, cjose_
         return false;
     }
 
-    // jwk must be OCT
-    if (jwk->kty != CJOSE_JWK_KTY_OCT)
+    // jwk must be an oct key of the size the alg names
+    const size_t kek_len = _cjose_jwe_aes_kw_kek_len(recipient, jwe, jwk, err);
+    if (0 == kek_len)
     {
-        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         return false;
     }
 
@@ -859,7 +896,7 @@ static bool _cjose_jwe_decrypt_ek_aes_kw(_jwe_int_recipient_t *recipient, cjose_
         return false;
     }
 
-    if (!_cjose_jwe_aes_kw_unwrap(jwk->keydata, jwk->keysize / 8, recipient->enc_key.raw, recipient->enc_key.raw_len, jwe->cek,
+    if (!_cjose_jwe_aes_kw_unwrap(jwk->keydata, kek_len, recipient->enc_key.raw, recipient->enc_key.raw_len, jwe->cek,
                                   &jwe->cek_len))
     {
         CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
