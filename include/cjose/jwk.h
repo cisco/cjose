@@ -313,7 +313,8 @@ cjose_jwk_ec_curve cjose_jwk_EC_get_curve(const cjose_jwk_t *jwk, cjose_err *err
  * \b NOTE: The caller MUST call cjose_jwk_release() to release the JWK's
  * resources.
  *
- * \param size The keysize, in bits
+ * \param size The keysize, in bits: a multiple of 8, the key being a sequence
+ *        of octets
  * \param err [out] An optional error object which can be used to get additional
  *        information in the event of an error.
  * \returns The generated symmetric JWK object.
