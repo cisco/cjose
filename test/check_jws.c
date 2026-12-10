@@ -1386,11 +1386,16 @@ START_TEST(test_cjose_jws_none)
                              ".eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
                              ".";
 
+    memset(&err, 0, sizeof(err));
     cjose_jws_t *jws = cjose_jws_import(JWS, strlen(JWS), &err);
     ck_assert_msg(NULL != jws,
                   "cjose_jws_import failed: "
                   "%s, file: %s, function: %s, line: %ld",
                   err.message, err.file, err.function, err.line);
+
+    // an import that succeeds reports no error: this one left behind the
+    // error of the algorithm selection that "none" is excused from
+    ck_assert_int_eq(CJOSE_ERR_NONE, err.code);
 
     static const char *JWK = "{ \"kty\": \"EC\","
                              "\"kid\": \"h4h93\","
@@ -1442,6 +1447,24 @@ START_TEST(test_cjose_jws_none)
 
     cjose_jws_release(jws);
     cjose_jwk_release(jwk);
+
+    // "none" excuses a header from selecting an algorithm, and not from the
+    // "crit" rule: with a "crit" the header is refused like any other
+    static const char *HDR_CRIT = "{\"alg\":\"none\",\"crit\":[\"cty\"],\"cty\":\"JWT\"}";
+    char *hdr_b64u = NULL;
+    size_t hdr_b64u_len = 0;
+    ck_assert(cjose_base64url_encode((const uint8_t *)HDR_CRIT, strlen(HDR_CRIT), &hdr_b64u, &hdr_b64u_len, &err));
+    const char *rest = strchr(JWS, '.');
+    char *with_crit = malloc(hdr_b64u_len + strlen(rest) + 1);
+    ck_assert(NULL != with_crit);
+    memcpy(with_crit, hdr_b64u, hdr_b64u_len);
+    strcpy(with_crit + hdr_b64u_len, rest);
+    memset(&err, 0, sizeof(err));
+    ck_assert_msg(NULL == cjose_jws_import(with_crit, strlen(with_crit), &err),
+                  "cjose_jws_import accepted a crit list with alg none");
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+    free(with_crit);
+    cjose_get_dealloc()(hdr_b64u);
 }
 END_TEST
 

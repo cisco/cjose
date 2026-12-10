@@ -89,11 +89,21 @@ static bool _cjose_jws_build_hdr(cjose_jws_t *jws, cjose_header_t *header, cjose
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-static bool _cjose_jws_validate_hdr(cjose_jws_t *jws, cjose_err *err)
+// the rules a JWS header is held to whatever its "alg" is. They are apart
+// from the selection of an algorithm below because a header whose "alg" is
+// "none" selects none and is held to them all the same: a rule that is added
+// belongs here
+static bool _cjose_jws_validate_hdr_rules(const cjose_jws_t *jws, cjose_err *err)
 {
     cjose_header_t *headers[] = { (cjose_header_t *)jws->hdr };
 
-    if (!_cjose_header_validate_crit(headers, sizeof(headers) / sizeof(headers[0]), err))
+    return _cjose_header_validate_crit(headers, sizeof(headers) / sizeof(headers[0]), err);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+static bool _cjose_jws_validate_hdr(cjose_jws_t *jws, cjose_err *err)
+{
+    if (!_cjose_jws_validate_hdr_rules(jws, err))
     {
         return false;
     }
@@ -831,28 +841,18 @@ cjose_jws_t *cjose_jws_import(const char *cser, size_t cser_len, cjose_err *err)
         return NULL;
     }
 
-    // validate the JSON header segment
-    if (!_cjose_jws_validate_hdr(jws, err))
+    // validate the JSON header segment. A JWS whose "alg" is "none" is
+    // imported to be read and is never signed or verified: there is no
+    // algorithm to select for it, and the rules that hold for every header
+    // hold for its header too. It is not validated first and excused after:
+    // that excused a "crit" with it and left the error of the validation in
+    // the cjose_err of an import that succeeded
+    const char *alg = json_string_value(json_object_get(jws->hdr, CJOSE_HDR_ALG));
+    const bool alg_none = (NULL != alg && 0 == strcmp(alg, CJOSE_HDR_ALG_NONE));
+    if (alg_none ? !_cjose_jws_validate_hdr_rules(jws, err) : !_cjose_jws_validate_hdr(jws, err))
     {
-        // make an exception for alg=none so that it will import/parse but not sign/verify
-        json_t *alg_obj = json_object_get(jws->hdr, CJOSE_HDR_ALG);
-        if (NULL == alg_obj)
-        {
-            CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
-            cjose_jws_release(jws);
-            return NULL;
-        }
-        const char *alg = json_string_value(alg_obj);
-        if ((!alg) || (strcmp(alg, CJOSE_HDR_ALG_NONE) != 0))
-        {
-            CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
-            cjose_jws_release(jws);
-            return NULL;
-        }
-
-        // alg=none is accepted (parse-only): clear the validation error
-        // recorded above so a successful import does not leave err populated
-        CJOSE_ERROR(err, CJOSE_ERR_NONE);
+        cjose_jws_release(jws);
+        return NULL;
     }
 
     // copy and b64u decode data segment
