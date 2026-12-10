@@ -1122,6 +1122,11 @@ START_TEST(test_cjose_jws_import_get_plain_after_verify)
                                    "wind for revealing them to the trees. — Kahlil Gibran";
     ck_assert_msg(memcmp(plain, plaintext, sizeof(plain) - 1) == 0, "verified plaintext from JWS doesn't match the original");
 
+    // its length goes with it, and there has to be somewhere to put that
+    memset(&err, 0, sizeof(err));
+    ck_assert(!cjose_jws_get_plaintext(jws, &plaintext, NULL, &err));
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+
     cjose_jws_release(jws);
     cjose_jwk_release(jwk);
 }

@@ -1641,7 +1641,7 @@ bool cjose_jws_verify(cjose_jws_t *jws, const cjose_jwk_t *jwk, cjose_err *err)
 ////////////////////////////////////////////////////////////////////////////////
 bool cjose_jws_get_plaintext(const cjose_jws_t *jws, uint8_t **plaintext, size_t *plaintext_len, cjose_err *err)
 {
-    if (NULL == jws || NULL == plaintext || NULL == jws->dat)
+    if (NULL == jws || NULL == plaintext || NULL == plaintext_len || NULL == jws->dat)
     {
         CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         return false;

@@ -1216,6 +1216,13 @@ START_TEST(test_cjose_jwe_encrypt_with_bad_content)
     ck_assert_msg(NULL == jwe, "cjose_jwe_encrypt created with NULL plaintext");
     ck_assert_msg(err.code == CJOSE_ERR_INVALID_ARG, "cjose_jwe_encrypt returned bad err.code");
 
+    // AES CBC went and read the 1024 octets it was told of
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A256CBC_HS512, &err));
+    memset(&err, 0, sizeof(err));
+    jwe = cjose_jwe_encrypt(jwk, hdr, NULL, 1024, &err);
+    ck_assert_msg(NULL == jwe, "cjose_jwe_encrypt created with NULL plaintext");
+    ck_assert_msg(err.code == CJOSE_ERR_INVALID_ARG, "cjose_jwe_encrypt returned bad err.code");
+
     cjose_jwk_release(jwk);
     cjose_header_release(hdr);
 }
@@ -1252,6 +1259,86 @@ START_TEST(test_cjose_jwe_import_export_compare)
     cjose_jwk_release(jwk);
     cjose_jwe_release(jwe);
     cjose_get_dealloc()(cser);
+}
+END_TEST
+
+// a JWE is decrypted after it was exported as it is before. The export freed
+// the raw parts, which a decryption reads, and kept their lengths
+START_TEST(test_cjose_jwe_decrypt_after_export)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    const char *const cases[][3] = {
+        { CJOSE_HDR_ALG_DIR, CJOSE_HDR_ENC_A128GCM, JWK_OCT_16 },    { CJOSE_HDR_ALG_DIR, CJOSE_HDR_ENC_A128CBC_HS256, JWK_OCT_32 },
+        { CJOSE_HDR_ALG_A128KW, CJOSE_HDR_ENC_A128GCM, JWK_OCT_16 }, { CJOSE_HDR_ALG_RSA_OAEP, CJOSE_HDR_ENC_A256GCM, JWK_RSA },
+        { CJOSE_HDR_ALG_ECDH_ES, CJOSE_HDR_ENC_A128GCM, JWK_EC },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        const char *alg = cases[i][0];
+        const char *enc = cases[i][1];
+        cjose_jwk_t *jwk = cjose_jwk_import(cases[i][2], strlen(cases[i][2]), &err);
+        ck_assert(NULL != jwk);
+        cjose_header_t *hdr = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, alg, &err));
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, enc, &err));
+
+        // the JWE that was encrypted, exported in both serializations
+        cjose_jwe_t *jwe = cjose_jwe_encrypt(jwk, hdr, plain, sizeof(plain) - 1, &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed (%s, %s): %s", alg, enc, err.message);
+        char *compact = cjose_jwe_export(jwe, &err);
+        ck_assert_msg(NULL != compact, "cjose_jwe_export failed (%s, %s): %s", alg, enc, err.message);
+        char *json = cjose_jwe_export_json(jwe, &err);
+        ck_assert_msg(NULL != json, "cjose_jwe_export_json failed (%s, %s): %s", alg, enc, err.message);
+        size_t len = 0;
+        uint8_t *out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+        ck_assert_msg(NULL != out, "not decrypted after its export (%s, %s): %s", alg, enc, err.message);
+        ck_assert_int_eq(sizeof(plain) - 1, len);
+        ck_assert(0 == memcmp(plain, out, len));
+        cjose_get_dealloc()(out);
+        cjose_jwe_release(jwe);
+
+        // one that was imported from the compact serialization
+        jwe = cjose_jwe_import(compact, strlen(compact), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import failed (%s, %s): %s", alg, enc, err.message);
+        char *again = cjose_jwe_export(jwe, &err);
+        ck_assert(NULL != again);
+        ck_assert_str_eq(compact, again);
+        cjose_get_dealloc()(again);
+        out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+        ck_assert_msg(NULL != out, "not decrypted after import and export (%s, %s): %s", alg, enc, err.message);
+        ck_assert_int_eq(sizeof(plain) - 1, len);
+        ck_assert(0 == memcmp(plain, out, len));
+        cjose_get_dealloc()(out);
+        cjose_jwe_release(jwe);
+
+        // and one from the JSON serialization
+        jwe = cjose_jwe_import_json(json, strlen(json), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed (%s, %s): %s", alg, enc, err.message);
+        again = cjose_jwe_export_json(jwe, &err);
+        ck_assert(NULL != again);
+        cjose_get_dealloc()(again);
+        out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+        ck_assert_msg(NULL != out, "not decrypted after JSON import and export (%s, %s): %s", alg, enc, err.message);
+        ck_assert_int_eq(sizeof(plain) - 1, len);
+        ck_assert(0 == memcmp(plain, out, len));
+        cjose_get_dealloc()(out);
+        cjose_jwe_release(jwe);
+
+        cjose_get_dealloc()(json);
+        cjose_get_dealloc()(compact);
+        cjose_header_release(hdr);
+        cjose_jwk_release(jwk);
+    }
+
+    // without a JWE there is nothing to export, in either serialization
+    memset(&err, 0, sizeof(err));
+    ck_assert(NULL == cjose_jwe_export_json(NULL, &err));
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+    memset(&err, 0, sizeof(err));
+    ck_assert(NULL == cjose_jwe_export(NULL, &err));
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
 }
 END_TEST
 
@@ -4137,6 +4224,7 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_with_bad_key);
     tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_with_bad_content);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_export_compare);
+    tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_after_export);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_data_after_padding);
     tcase_add_test(tc_jwe, test_cjose_jwe_recipients_not_allocated);
 #if OPENSSL_VERSION_NUMBER >= 0x30100000L

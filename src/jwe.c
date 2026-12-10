@@ -160,9 +160,8 @@ static inline bool _cjose_convert_part(struct _cjose_jwe_part_int *part, cjose_e
         return false;
     }
 
-    // dealloc the raw part, we will never need it again
-    cjose_get_dealloc()(part->raw);
-    part->raw = NULL;
+    // the raw part stays with its length: it is what a decryption reads, and
+    // a JWE can be decrypted after it was exported
     return true;
 }
 
@@ -2286,6 +2285,13 @@ static bool _cjose_jwe_encrypt_dat_aes_cbc(cjose_jwe_t *jwe, const uint8_t *plai
     }
     const char *enc = json_string_value(enc_obj);
 
+    // there is no plaintext of any length behind a null pointer
+    if (NULL == plaintext && plaintext_len > 0)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        return false;
+    }
+
     // get the AES cipher
     EVP_CIPHER_CTX *ctx = NULL;
     const EVP_CIPHER *cipher = NULL;
@@ -2906,6 +2912,12 @@ static inline bool _cjose_add_json_part(json_t *obj, const char *key, struct _cj
 ////////////////////////////////////////////////////////////////////////////////
 char *cjose_jwe_export_json(cjose_jwe_t *jwe, cjose_err *err)
 {
+
+    if (NULL == jwe)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        return NULL;
+    }
 
     if (!_cjose_convert_to_base64(jwe, err))
     {
