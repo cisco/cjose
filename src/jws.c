@@ -416,8 +416,10 @@ static bool _cjose_jws_rsa_sign(cjose_jws_t *jws, const cjose_jwk_t *jwk, const 
         return false;
     }
     ctx = EVP_PKEY_CTX_new(key, NULL);
-    if (ctx == NULL || EVP_PKEY_sign_init(ctx) != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx, padding) != 1
-        || EVP_PKEY_CTX_set_signature_md(ctx, digest_alg) != 1
+    // the digest goes in before the padding: OpenSSL gives a context that is set to PSS padding and has no digest yet
+    // SHA-1, which a FIPS provider that checks the digest of a signature refuses for signing
+    if (ctx == NULL || EVP_PKEY_sign_init(ctx) != 1 || EVP_PKEY_CTX_set_signature_md(ctx, digest_alg) != 1
+        || EVP_PKEY_CTX_set_rsa_padding(ctx, padding) != 1
         || (padding == RSA_PKCS1_PSS_PADDING
             && (EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, digest_alg) != 1
                 || EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, RSA_PSS_SALTLEN_DIGEST) != 1))
@@ -928,8 +930,9 @@ static bool _cjose_jws_verify_sig_ps(cjose_jws_t *jws, const cjose_jwk_t *jwk, c
         goto _cjose_jws_verify_sig_ps_cleanup;
     }
     ctx = EVP_PKEY_CTX_new(key, NULL);
-    if (ctx == NULL || EVP_PKEY_verify_init(ctx) != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PSS_PADDING) != 1
-        || EVP_PKEY_CTX_set_signature_md(ctx, digest_alg) != 1 || EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, digest_alg) != 1
+    // the digest before the padding, as in _cjose_jws_rsa_sign, so that the context is never one of PSS with SHA-1
+    if (ctx == NULL || EVP_PKEY_verify_init(ctx) != 1 || EVP_PKEY_CTX_set_signature_md(ctx, digest_alg) != 1
+        || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PSS_PADDING) != 1 || EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, digest_alg) != 1
         || EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, RSA_PSS_SALTLEN_DIGEST) != 1
         || EVP_PKEY_verify(ctx, jws->sig, jws->sig_len, jws->dig, jws->dig_len) != 1)
     {
