@@ -102,6 +102,8 @@ static const cjose_jwk_t *cjose_multi_key_locator(cjose_jwe_t *jwe, cjose_header
 
 static const cjose_jwk_t *cjose_multi_key_locator_none(cjose_jwe_t *jwe, cjose_header_t *hdr, void *data) { return NULL; }
 
+static const cjose_jwk_t *cjose_multi_key_locator_fixed(cjose_jwe_t *jwe, cjose_header_t *hdr, void *data) { return data; }
+
 START_TEST(test_cjose_jwe_node_jose_encrypt_self_decrypt)
 {
     cjose_err err;
@@ -1530,6 +1532,308 @@ START_TEST(test_cjose_jwe_decrypt_bad_params)
 
     cjose_jwe_release(jwe);
     cjose_jwk_release(jwk);
+}
+END_TEST
+
+// a JWE whose content is encrypted with AES GCM under a content encryption key
+// of 16 zero octets, which is what the buffer of that key holds when the
+// encrypted key of a recipient did not decrypt into it. The encrypted key is
+// ek_len octets that decrypt to nothing. The result is to be freed with free()
+static char *_jwe_under_zero_cek(const char *alg, size_t ek_len, bool json, const uint8_t *plain, size_t plain_len)
+{
+    cjose_err err;
+    static const uint8_t cek[16] = { 0 };
+    static const uint8_t iv[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    uint8_t ek[512], ct[64], tag[16];
+    char hdr[64];
+    char *b64u[5] = { NULL, NULL, NULL, NULL, NULL };
+    size_t len = 0, total = 0;
+    int outl = 0, finl = 0;
+
+    ck_assert(ek_len <= sizeof(ek) && plain_len <= sizeof(ct));
+    snprintf(hdr, sizeof(hdr), "{\"alg\":\"%s\",\"enc\":\"A128GCM\"}", alg);
+    ck_assert(cjose_base64url_encode((const uint8_t *)hdr, strlen(hdr), &b64u[0], &len, &err));
+
+    // the additional authenticated data is the encoded protected header
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    ck_assert(NULL != ctx);
+    ck_assert(1 == EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, cek, iv));
+    ck_assert(1 == EVP_EncryptUpdate(ctx, NULL, &outl, (const uint8_t *)b64u[0], (int)len));
+    ck_assert(1 == EVP_EncryptUpdate(ctx, ct, &outl, plain, (int)plain_len));
+    ck_assert(1 == EVP_EncryptFinal_ex(ctx, ct + outl, &finl));
+    ck_assert(1 == EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, sizeof(tag), tag));
+    EVP_CIPHER_CTX_free(ctx);
+
+    memset(ek, 0xab, sizeof(ek));
+    ck_assert(cjose_base64url_encode(ek, ek_len, &b64u[1], &len, &err));
+    ck_assert(cjose_base64url_encode(iv, sizeof(iv), &b64u[2], &len, &err));
+    ck_assert(cjose_base64url_encode(ct, plain_len, &b64u[3], &len, &err));
+    ck_assert(cjose_base64url_encode(tag, sizeof(tag), &b64u[4], &len, &err));
+
+    for (size_t i = 0; i < 5; i++)
+    {
+        total += strlen(b64u[i]);
+    }
+    total += 128;
+    char *result = malloc(total);
+    ck_assert(NULL != result);
+    snprintf(result, total,
+             json ? "{\"protected\":\"%s\",\"encrypted_key\":\"%s\",\"iv\":\"%s\",\"ciphertext\":\"%s\",\"tag\":\"%s\"}"
+                  : "%s.%s.%s.%s.%s",
+             b64u[0], b64u[1], b64u[2], b64u[3], b64u[4]);
+    for (size_t i = 0; i < 5; i++)
+    {
+        cjose_get_dealloc()(b64u[i]);
+    }
+    return result;
+}
+
+// with Direct Encryption the key a call is given is the content encryption
+// key. The one of an earlier call on the same JWE was kept and used in its
+// place: a wrong key of the right size locked the right one out, and after
+// the right one any oct key decrypted, whatever its size
+START_TEST(test_cjose_jwe_decrypt_dir_key_of_the_call)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    static const char *const encs[] = { CJOSE_HDR_ENC_A128GCM, CJOSE_HDR_ENC_A128CBC_HS256 };
+    const char *const keys[] = { JWK_OCT_16, JWK_OCT_32 };
+    static const size_t bits[] = { 128, 256 };
+
+    for (size_t i = 0; i < 2; i++)
+    {
+        cjose_jwk_t *key = cjose_jwk_import(keys[i], strlen(keys[i]), &err);
+        cjose_jwk_t *other = cjose_jwk_create_oct_random(bits[i], &err);
+        cjose_jwk_t *longer = cjose_jwk_create_oct_random(2 * bits[i], &err);
+        ck_assert(NULL != key && NULL != other && NULL != longer);
+        cjose_header_t *hdr = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_DIR, &err));
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, encs[i], &err));
+        cjose_jwe_t *jwe = cjose_jwe_encrypt(key, hdr, plain, sizeof(plain) - 1, &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed (%s): %s", encs[i], err.message);
+        char *compact = cjose_jwe_export(jwe, &err);
+        ck_assert(NULL != compact);
+        cjose_jwe_release(jwe);
+
+        jwe = cjose_jwe_import(compact, strlen(compact), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import failed (%s): %s", encs[i], err.message);
+        size_t len = 0;
+
+        // a wrong key, then the right one
+        ck_assert(NULL == cjose_jwe_decrypt(jwe, other, &len, &err));
+        ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+        uint8_t *out = cjose_jwe_decrypt(jwe, key, &len, &err);
+        ck_assert_msg(NULL != out, "the right key is refused after a wrong one (%s): %s", encs[i], err.message);
+        ck_assert_int_eq(sizeof(plain) - 1, len);
+        ck_assert(0 == memcmp(plain, out, len));
+        cjose_get_dealloc()(out);
+
+        // and a wrong one after the right one, of the right size or not
+        out = cjose_jwe_decrypt(jwe, other, &len, &err);
+        ck_assert_msg(NULL == out, "a wrong key decrypts after the right one (%s)", encs[i]);
+        ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+        out = cjose_jwe_decrypt(jwe, key, &len, &err);
+        ck_assert_msg(NULL != out, "cjose_jwe_decrypt failed (%s): %s", encs[i], err.message);
+        cjose_get_dealloc()(out);
+        out = cjose_jwe_decrypt(jwe, longer, &len, &err);
+        ck_assert_msg(NULL == out, "a key of another size decrypts after the right one (%s)", encs[i]);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+
+        cjose_jwe_release(jwe);
+        cjose_get_dealloc()(compact);
+        cjose_header_release(hdr);
+        cjose_jwk_release(longer);
+        cjose_jwk_release(other);
+        cjose_jwk_release(key);
+    }
+}
+END_TEST
+
+// a decryption that fails leaves no content encryption key on the JWE. One in
+// which the encrypted key did not decrypt left the buffer for that key there,
+// holding zeros, and cjose_jwe_decrypt_multi takes a key on the JWE for a
+// recipient having been decrypted: a second call that located no key at all
+// decrypted the content with 16 zero octets, which whoever made the JWE knows
+START_TEST(test_cjose_jwe_decrypt_no_cek_after_failure)
+{
+    cjose_err err;
+    static const uint8_t forged[] = "not from the sender";
+    size_t len = 0;
+
+    cjose_jwk_t *oct = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+    cjose_jwk_t *rsa = cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err);
+    ck_assert(NULL != oct && NULL != rsa);
+
+    // AES Key Wrap, JSON serialization, cjose_jwe_decrypt_multi both times
+    char *json = _jwe_under_zero_cek(CJOSE_HDR_ALG_A128KW, 24, true, forged, sizeof(forged) - 1);
+    cjose_jwe_t *jwe = cjose_jwe_import_json(json, strlen(json), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed: %s", err.message);
+
+    // no key located and nothing decrypted before: refused
+    ck_assert(NULL == cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_none, NULL, &len, &err));
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+
+    // the encrypted key does not unwrap
+    ck_assert(NULL == cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_fixed, oct, &len, &err));
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+
+    uint8_t *out = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_none, NULL, &len, &err);
+    ck_assert_msg(NULL == out, "decrypted without a key after a decryption that failed (A128KW)");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+    ck_assert(NULL == jwe->cek);
+    cjose_jwe_release(jwe);
+    free(json);
+
+    // RSA-OAEP, compact serialization, cjose_jwe_decrypt first
+    char *compact
+        = _jwe_under_zero_cek(CJOSE_HDR_ALG_RSA_OAEP, cjose_jwk_get_keysize(rsa, &err) / 8, false, forged, sizeof(forged) - 1);
+    jwe = cjose_jwe_import(compact, strlen(compact), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import failed: %s", err.message);
+    ck_assert(NULL == cjose_jwe_decrypt(jwe, rsa, &len, &err));
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+
+    out = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_none, NULL, &len, &err);
+    ck_assert_msg(NULL == out, "decrypted without a key after a decryption that failed (RSA-OAEP)");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+    ck_assert(NULL == jwe->cek);
+    cjose_jwe_release(jwe);
+    free(compact);
+
+    cjose_jwk_release(rsa);
+    cjose_jwk_release(oct);
+}
+END_TEST
+
+// nor does a decryption that succeeds: cjose_jwe_decrypt_multi decrypted again
+// when a second call located no key, and ECDH-ES put the key it derived in the
+// place of the one before without releasing that
+START_TEST(test_cjose_jwe_decrypt_no_cek_after_success)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    size_t len = 0;
+
+    // AES Key Wrap through cjose_jwe_decrypt_multi
+    cjose_jwk_t *oct = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+    ck_assert(NULL != oct);
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A128KW, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_jwe_t *jwe = cjose_jwe_encrypt(oct, hdr, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed: %s", err.message);
+    char *json = cjose_jwe_export_json(jwe, &err);
+    ck_assert(NULL != json);
+    cjose_jwe_release(jwe);
+
+    jwe = cjose_jwe_import_json(json, strlen(json), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed: %s", err.message);
+    uint8_t *out = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_fixed, oct, &len, &err);
+    ck_assert_msg(NULL != out, "cjose_jwe_decrypt_multi failed: %s", err.message);
+    ck_assert_int_eq(sizeof(plain) - 1, len);
+    ck_assert(0 == memcmp(plain, out, len));
+    cjose_get_dealloc()(out);
+
+    out = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_none, NULL, &len, &err);
+    ck_assert_msg(NULL == out, "decrypted without a key after a decryption that succeeded");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+    ck_assert(NULL == jwe->cek);
+    cjose_jwe_release(jwe);
+    cjose_get_dealloc()(json);
+    cjose_header_release(hdr);
+    cjose_jwk_release(oct);
+
+    // ECDH-ES, twice
+    cjose_jwk_t *ec = cjose_jwk_import(JWK_EC, strlen(JWK_EC), &err);
+    ck_assert(NULL != ec);
+    hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_ECDH_ES, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    jwe = cjose_jwe_encrypt(ec, hdr, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed: %s", err.message);
+    char *compact = cjose_jwe_export(jwe, &err);
+    ck_assert(NULL != compact);
+    cjose_jwe_release(jwe);
+
+    jwe = cjose_jwe_import(compact, strlen(compact), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import failed: %s", err.message);
+    for (int i = 0; i < 2; i++)
+    {
+        out = cjose_jwe_decrypt(jwe, ec, &len, &err);
+        ck_assert_msg(NULL != out, "cjose_jwe_decrypt failed (%d): %s", i, err.message);
+        ck_assert_int_eq(sizeof(plain) - 1, len);
+        ck_assert(0 == memcmp(plain, out, len));
+        cjose_get_dealloc()(out);
+        ck_assert(NULL == jwe->cek);
+    }
+    cjose_jwe_release(jwe);
+    cjose_get_dealloc()(compact);
+    cjose_header_release(hdr);
+    cjose_jwk_release(ec);
+}
+END_TEST
+
+// an allocator that fails one allocation, the one that is
+// _countdown_alloc_left allocations away, and a key locator that arms it
+static size_t _countdown_alloc_left = 0;
+
+static void *_countdown_alloc(size_t n)
+{
+    if (_countdown_alloc_left > 0 && 0 == --_countdown_alloc_left)
+    {
+        return NULL;
+    }
+    return malloc(n);
+}
+
+static const cjose_jwk_t *cjose_multi_key_locator_alloc_failure(cjose_jwe_t *jwe, cjose_header_t *hdr, void *data)
+{
+    // with Direct Encryption the first allocation after this is the content
+    // encryption key of the JWE and the second the copy of it that
+    // cjose_jwe_decrypt_multi compares the other recipients with
+    _countdown_alloc_left = 2;
+    return data;
+}
+
+// nor does a decryption that runs out of memory once the key is there
+START_TEST(test_cjose_jwe_decrypt_no_cek_after_alloc_failure)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    size_t len = 0;
+
+    cjose_jwk_t *oct = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+    ck_assert(NULL != oct);
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_DIR, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_jwe_t *jwe = cjose_jwe_encrypt(oct, hdr, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed: %s", err.message);
+    char *compact = cjose_jwe_export(jwe, &err);
+    ck_assert(NULL != compact);
+    cjose_jwe_release(jwe);
+    jwe = cjose_jwe_import(compact, strlen(compact), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import failed: %s", err.message);
+
+    // the allocators are the default ones again before anything is asserted
+    memset(&err, 0, sizeof(err));
+    cjose_set_alloc_funcs(_countdown_alloc, NULL, NULL);
+    uint8_t *out = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_alloc_failure, oct, &len, &err);
+    const size_t left = _countdown_alloc_left;
+    _countdown_alloc_left = 0;
+    cjose_set_alloc_funcs(NULL, NULL, NULL);
+    ck_assert(NULL == out);
+    ck_assert_int_eq(CJOSE_ERR_NO_MEMORY, err.code);
+    ck_assert_int_eq(0, left);
+
+    out = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_none, NULL, &len, &err);
+    ck_assert_msg(NULL == out, "decrypted without a key after a decryption that ran out of memory");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+    ck_assert(NULL == jwe->cek);
+
+    cjose_jwe_release(jwe);
+    cjose_get_dealloc()(compact);
+    cjose_header_release(hdr);
+    cjose_jwk_release(oct);
 }
 END_TEST
 
@@ -3579,6 +3883,10 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_import_data_after_padding);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_invalid_serialization);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_bad_params);
+    tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_dir_key_of_the_call);
+    tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_no_cek_after_failure);
+    tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_no_cek_after_success);
+    tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_no_cek_after_alloc_failure);
     tcase_add_test(tc_jwe, test_cjose_jwe_multiple_recipients);
     tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_cbc_cek_random);
 #ifndef HAVE_RSA_PKCS1_PADDING

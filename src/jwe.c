@@ -3263,7 +3263,7 @@ uint8_t *cjose_jwe_decrypt_multi(cjose_jwe_t *jwe, cjose_key_locator key_locator
             if (!cek)
             {
                 CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
-                return NULL;
+                goto _cjose_jwe_decrypt_multi_fail;
             }
             memcpy(cek, jwe->cek, cek_len);
         }
@@ -3301,12 +3301,19 @@ _cjose_jwe_decrypt_multi_fail:
 
     _cjose_release_cek(&cek, cek_len);
 
+    // the content encryption key does not outlive the call, whichever way it
+    // ends: one that was left on the JWE made a later call on the same JWE
+    // decrypt with it, without any key
+    _cjose_release_cek(&jwe->cek, jwe->cek_len);
+
     return content;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 uint8_t *cjose_jwe_decrypt(cjose_jwe_t *jwe, const cjose_jwk_t *jwk, size_t *content_len, cjose_err *err)
 {
+    uint8_t *content = NULL;
+
     if (NULL == jwe || NULL == jwk || NULL == content_len || jwe->to_count > 1)
     {
         CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
@@ -3315,26 +3322,33 @@ uint8_t *cjose_jwe_decrypt(cjose_jwe_t *jwe, const cjose_jwk_t *jwk, size_t *con
 
     if (!_cjose_jwe_validate_decrypt_key(jwe->to, (cjose_header_t *)jwe->hdr, (cjose_header_t *)jwe->shared_hdr, jwk, err))
     {
-        return NULL;
+        goto _cjose_jwe_decrypt_finish;
     }
 
     // decrypt JWE content-encryption key from encrypted key
     if (!jwe->to[0].fns.decrypt_ek(jwe->to, jwe, jwk, err))
     {
-        return NULL;
+        goto _cjose_jwe_decrypt_finish;
     }
 
     // decrypt JWE encrypted data
     if (!jwe->fns.decrypt_dat(jwe, err))
     {
-        return NULL;
+        goto _cjose_jwe_decrypt_finish;
     }
 
     // take the plaintext data from the jwe object
-    uint8_t *content = jwe->dat;
+    content = jwe->dat;
     *content_len = jwe->dat_len;
     jwe->dat = NULL;
     jwe->dat_len = 0;
+
+_cjose_jwe_decrypt_finish:
+
+    // the content encryption key does not outlive the call, whichever way it
+    // ends: with one left on the JWE, Direct Encryption took it for the key
+    // of the next call and never looked at the key that call was given
+    _cjose_release_cek(&jwe->cek, jwe->cek_len);
 
     return content;
 }
