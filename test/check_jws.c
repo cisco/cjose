@@ -61,6 +61,20 @@ static const char *JWK_COMMON_EC_SECP_256K1 = "{ \"kty\":\"EC\","
                                               "\"y\":\"36uMVGM7hnw-N6GnjFcihWE3SkrhMLzzLCdPMXPEXlA\","
                                               "\"d\":\"rhYFsBPF9q3-uZThy7B3c4LDF_8wnozFUAEm5LLC4Zw\" }";
 
+// a key on P-384 and one on P-521, generated for these tests
+static const char *JWK_COMMON_EC_P_384 = "{ \"kty\":\"EC\","
+                                         "\"crv\":\"P-384\","
+                                         "\"x\":\"Fpfl7jjkpMHsj1af6v9-njlP8VZq4hpxYvIsm7W-OZm9zzFWwdMRT5zXF-SZ9ePt\","
+                                         "\"y\":\"QG0bNXxIvK-RnCnTBFwN3wRbGShcVAWvMf6IcayXw6QunBRzcRgeEnh_1lSxZ4kk\","
+                                         "\"d\":\"u0_MYRgiqerlGOO-Wo_sJwo0dVO6jlNZ4CHmZl19e10noYsqsdXFcU5d_L7BMhkK\" }";
+
+static const char *JWK_COMMON_EC_P_521
+    = "{ \"kty\":\"EC\","
+      "\"crv\":\"P-521\","
+      "\"x\":\"AH5lU6ie30Hjn0hRWVYL8SUwuro-U43tpOWwq_WJz5mPy_MSPtFmIJTcZ0j-jvTVnzR1b-0Mk9tI1YkZIHH3_XW1\","
+      "\"y\":\"AI8YoRz9af_F9ummNROBR4ojdHWUmTnodQdB6WLTW2VVvtoqarXBeK7lb_hXE6L_Vzd2bnDW1b7tsC36aGoiL_76\","
+      "\"d\":\"ALzFH2q44bwYa5Ff_UIdJcFh2Gs-QFYn0s7kyp62cwfX8EFi2Xw-uOHSOaR1dCOvvpxO8-54LdZbhBiBpTZ_D_g4\" }";
+
 // RFC 8037 appendix A.1: an Ed25519 key pair
 static const char *JWK_COMMON_OKP_ED25519 = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\","
                                             "\"d\":\"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\","
@@ -92,9 +106,12 @@ static const char *_self_get_jwk_by_alg(const char *alg)
         return JWK_COMMON_OCT;
     if (strcmp(alg, CJOSE_HDR_ALG_ES256K) == 0)
         return JWK_COMMON_EC_SECP_256K1;
-    if ((strcmp(alg, CJOSE_HDR_ALG_ES256) == 0) || (strcmp(alg, CJOSE_HDR_ALG_ES384) == 0)
-        || (strcmp(alg, CJOSE_HDR_ALG_ES512) == 0))
+    if (strcmp(alg, CJOSE_HDR_ALG_ES256) == 0)
         return JWK_COMMON_EC;
+    if (strcmp(alg, CJOSE_HDR_ALG_ES384) == 0)
+        return JWK_COMMON_EC_P_384;
+    if (strcmp(alg, CJOSE_HDR_ALG_ES512) == 0)
+        return JWK_COMMON_EC_P_521;
     if (strcmp(alg, CJOSE_HDR_ALG_ED25519) == 0)
         return JWK_COMMON_OKP_ED25519;
     if (strcmp(alg, CJOSE_HDR_ALG_ED448) == 0)
@@ -261,6 +278,126 @@ START_TEST(test_cjose_jws_es256k_rejects_wrong_curve)
     cjose_jws_release(jws);
     cjose_jwk_release(secp256k1);
     cjose_jwk_release(p256);
+}
+END_TEST
+
+// an ECDSA "alg" is defined with its curve as well as its digest: ES256 is
+// P-256 with SHA-256, ES384 is P-384 with SHA-384 and ES512 is P-521 with
+// SHA-512 (RFC 7518 section 3.4). Only ES256K was held to its curve, and the
+// other three signed and verified with a key on any of the three NIST curves
+START_TEST(test_cjose_jws_ecdsa_curve_of_alg)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    static const char *const algs[] = { CJOSE_HDR_ALG_ES256, CJOSE_HDR_ALG_ES384, CJOSE_HDR_ALG_ES512, CJOSE_HDR_ALG_ES256K };
+    static const char *const curves[] = { "P-256", "P-384", "P-521", "secp256k1" };
+    const char *const keys[] = { JWK_COMMON_EC, JWK_COMMON_EC_P_384, JWK_COMMON_EC_P_521, JWK_COMMON_EC_SECP_256K1 };
+    cjose_jwk_t *jwk[4];
+
+    for (size_t k = 0; k < 4; k++)
+    {
+        jwk[k] = cjose_jwk_import(keys[k], strlen(keys[k]), &err);
+        ck_assert_msg(NULL != jwk[k], "cjose_jwk_import failed (%s): %s", curves[k], err.message);
+    }
+
+    for (size_t a = 0; a < 4; a++)
+    {
+        cjose_header_t *hdr = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, algs[a], &err));
+        for (size_t k = 0; k < 4; k++)
+        {
+            memset(&err, 0, sizeof(err));
+            cjose_jws_t *jws = cjose_jws_sign(jwk[k], hdr, plain, sizeof(plain) - 1, &err);
+            if (a != k)
+            {
+                ck_assert_msg(NULL == jws, "%s signed with a key on %s", algs[a], curves[k]);
+                ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+                continue;
+            }
+            ck_assert_msg(NULL != jws, "cjose_jws_sign failed (%s): %s", algs[a], err.message);
+            ck_assert_msg(cjose_jws_verify(jws, jwk[k], &err), "cjose_jws_verify failed (%s): %s", algs[a], err.message);
+
+            // a key on another curve is refused for what it is, before the
+            // signature is looked at
+            for (size_t other = 0; other < 4; other++)
+            {
+                if (other == k)
+                {
+                    continue;
+                }
+                memset(&err, 0, sizeof(err));
+                ck_assert_msg(!cjose_jws_verify(jws, jwk[other], &err), "%s verified with a key on %s", algs[a], curves[other]);
+                ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+            }
+            cjose_jws_release(jws);
+        }
+        cjose_header_release(hdr);
+    }
+
+    // signatures cjose made before the curve was held to the name, with the
+    // key on another curve: that key does not verify them any more
+    static const struct
+    {
+        const char *jws;
+        size_t key;
+    } made_before[] = {
+        { "eyJhbGciOiJFUzI1NiJ9.U2V0ZWMgQXN0cm9ub215.1bzwqJdhaaBBS17NypJvOmPHHbsKyWk9WBxu1x4h0IfGCG_rze_zszZ12PUAgrT2KcS1RxK_"
+          "BYPQbhBkDIhgBiOEpkVvtxWZerAXiG7dJdEdSrURwLdq0rxvIOPfqhLP",
+          1 }, // ES256, P-384
+        { "eyJhbGciOiJFUzI1NiJ9.U2V0ZWMgQXN0cm9ub215.AVhfiGjfBISg5nLP4KjG8JfAtDVfavbMR7es7JZvw6opPryAAIIC09zp_96nVUE12_JEEC18jQV-"
+          "PCNvsFQNfBbvAbZNWLIapwAoQ3tU5wYSxlW3nqWKldfKo1n5oQlg3iLld13IUd_ze7mNvWAmkkLjTUXmjrHHhi1459H85nlx6_t0",
+          2 }, // ES256, P-521
+        { "eyJhbGciOiJFUzM4NCJ9.U2V0ZWMgQXN0cm9ub215.4V3X5_6M7mQlUcFCIQcmiLC9qhjHpIaXuXAiMUzKbWG4jhFwVZTo-"
+          "oKGIK64sNU7wym8Na9u3W6OEbU6LtGG0w",
+          0 }, // ES384, P-256
+        { "eyJhbGciOiJFUzM4NCJ9.U2V0ZWMgQXN0cm9ub215.AU_"
+          "VBBa6NwBoDL3Dx0kHNBEVUUOlq4EBwd9yybBPG21fW5xzfg0MabRwCz8ro0GJ81o8eZVu12XnUvVqB_FuwjlHAJ_bYhmtYjBf_"
+          "LkQ45hepcJcOkiOvE3NQi3Cmv-ialQh3dbpmsXl_CcucLCQyRkntWqfnicyDP9xEp6QFK7uL13-",
+          2 }, // ES384, P-521
+        { "eyJhbGciOiJFUzUxMiJ9.U2V0ZWMgQXN0cm9ub215."
+          "kaNR1uGcifOHxXiB1J3tHYvvewoIYyMeYFIgNTpNMVrovgxYuwelHQFg2xodPZSsWsJEHPYEYlI98sMMhAUr8A",
+          0 }, // ES512, P-256
+        { "eyJhbGciOiJFUzUxMiJ9.U2V0ZWMgQXN0cm9ub215.NH-fPRTcM0DKMI16Hko9QaP-K_1zaogfe9oeU7BlSSxizv3Yrx3919SFGLT-"
+          "iznaTBLxdG9Xv3hRmIl33t5pKBU-0f79c03ZsKxpV6azn_XGEN9gjXGmjxXI5Y5ORttM",
+          1 }, // ES512, P-384
+    };
+    for (size_t i = 0; i < sizeof(made_before) / sizeof(made_before[0]); i++)
+    {
+        cjose_jws_t *jws = cjose_jws_import(made_before[i].jws, strlen(made_before[i].jws), &err);
+        ck_assert_msg(NULL != jws, "cjose_jws_import failed (%zu): %s", i, err.message);
+        memset(&err, 0, sizeof(err));
+        ck_assert_msg(!cjose_jws_verify(jws, jwk[made_before[i].key], &err), "verified with a key on %s (%zu)",
+                      curves[made_before[i].key], i);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+        cjose_jws_release(jws);
+    }
+
+    for (size_t k = 0; k < 4; k++)
+    {
+        cjose_jwk_release(jwk[k]);
+    }
+
+    // RFC 7515 appendix A.4, ES512 with the key on P-521 it was signed with
+    static const char *const RFC7515_A4_JWK
+        = "{\"kty\":\"EC\",\"crv\":\"P-521\","
+          "\"x\":\"AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrjcBpXp5EOnYG_NjFZ6OvLFV1jSfS9tsz4qUxcWceqwQGk\","
+          "\"y\":\"ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaZmh9ubmf63e3kyMj2\","
+          "\"d\":\"AY5pb7A0UFiB3RELSD64fTLOSV_jazdF7fLYyuTw8lOfRhWg6Y6rUrPAxerEzgdRhajnu0ferB0d53vM9mE15j2C\"}";
+    static const char *const RFC7515_A4_JWS
+        = "eyJhbGciOiJFUzUxMiJ9.UGF5bG9hZA.AdwMgeerwtHoh-l192l60hp9wAHZFVJbLfD_UxMi70cwnZOYaRI1bKPWROc-mZZqwqT2SI-KGDKB34XO0aw_"
+          "7XdtAG8GaSwFKdCAPZgoXD2YBJZCPEX3xKpRwcdOO8KpEHwJjyqOgzDO7iKvU8vcnwNrmxYbSW9ERBXukOXolLzeO_Jn";
+    cjose_jwk_t *a4_jwk = cjose_jwk_import(RFC7515_A4_JWK, strlen(RFC7515_A4_JWK), &err);
+    ck_assert_msg(NULL != a4_jwk, "cjose_jwk_import failed: %s", err.message);
+    cjose_jws_t *a4_jws = cjose_jws_import(RFC7515_A4_JWS, strlen(RFC7515_A4_JWS), &err);
+    ck_assert_msg(NULL != a4_jws, "cjose_jws_import failed: %s", err.message);
+    ck_assert_msg(cjose_jws_verify(a4_jws, a4_jwk, &err), "cjose_jws_verify failed: %s", err.message);
+    uint8_t *a4_plain = NULL;
+    size_t a4_plain_len = 0;
+    ck_assert(cjose_jws_get_plaintext(a4_jws, &a4_plain, &a4_plain_len, &err));
+    ck_assert_int_eq(strlen("Payload"), a4_plain_len);
+    ck_assert(0 == memcmp("Payload", a4_plain, a4_plain_len));
+    cjose_jws_release(a4_jws);
+    cjose_jwk_release(a4_jwk);
 }
 END_TEST
 
@@ -2170,6 +2307,7 @@ Suite *cjose_jws_suite(void)
     tcase_add_test(tc_jws, test_cjose_jws_verify_ec256);
     tcase_add_test(tc_jws, test_cjose_jws_verify_es256k);
     tcase_add_test(tc_jws, test_cjose_jws_es256k_rejects_wrong_curve);
+    tcase_add_test(tc_jws, test_cjose_jws_ecdsa_curve_of_alg);
     tcase_add_test(tc_jws, test_cjose_jws_verify_ed25519);
     tcase_add_test(tc_jws, test_cjose_jws_sign_ed25519);
     tcase_add_test(tc_jws, test_cjose_jws_sign_verify_ed448);
