@@ -78,6 +78,13 @@ struct _cjose_jwe_int
 
     size_t to_count; // recipients count.
     _jwe_int_recipient_t *to;
+
+#ifdef HAVE_RSA_PKCS1_PADDING
+    // the secret behind the keys that stand in for RSA1_5 encrypted keys that
+    // give none, drawn when the first RSA1_5 encrypted key is decrypted
+    uint8_t ek_secret[32];
+    bool has_ek_secret;
+#endif
 };
 
 // PBES2 (RFC 7518 section 4.8) parameter bounds. Of these only the minimum
