@@ -13,10 +13,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+#include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/evp.h>
 #include <openssl/aes.h>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
 
 #include "include/concatkdf_int.h"
 #include "include/header_int.h"
@@ -1595,9 +1598,175 @@ static bool _cjose_jwe_encrypt_ek_rsa1_5(_jwe_int_recipient_t *recipient, cjose_
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// The key that stands in for an RSA1_5 encrypted key that gives none: HMAC
+// SHA-512 of the encrypted key, under a key that is derived, with HMAC SHA-512
+// again, from the modulus and the public exponent of the RSA key and a secret
+// that is drawn once for the JWE. It is not a new random key every time: it
+// is the same one for the same encrypted key and the same public key, and
+// another one for another encrypted key, another modulus or another
+// exponent. Recipients that carry the same encrypted key for the same public
+// key then agree in cjose_jwe_decrypt_multi whether it gives a key or not,
+// and one whose encrypted key gives no key agrees with none that carries
+// another encrypted key or has another public key. One case is out of reach:
+// a private key can go with more than one public exponent, and those are
+// different public keys here, which cannot be seen without the factors. The
+// modulus and the exponent are written to the scratch buffer in turn, which
+// is of the size of the modulus: an exponent of more octets than that, which
+// no RSA key has, is an error. The result is EVP_MAX_MD_SIZE octets
+static bool _cjose_jwe_rsa1_5_substitute(cjose_jwe_t *jwe,
+                                         const _jwe_int_recipient_t *recipient,
+                                         EVP_PKEY *key,
+                                         uint8_t *scratch,
+                                         size_t scratch_len,
+                                         uint8_t *substitute,
+                                         cjose_err *err)
+{
+    uint8_t n_key[EVP_MAX_MD_SIZE];
+    size_t n_key_len = 0;
+    uint8_t mac_key[EVP_MAX_MD_SIZE];
+    size_t mac_key_len = 0;
+    size_t substitute_len = 0;
+    BIGNUM *n = NULL;
+    BIGNUM *e = NULL;
+    bool retval = false;
+
+    if (!jwe->has_ek_secret)
+    {
+        if (1 != RAND_priv_bytes_ex(NULL, jwe->ek_secret, sizeof(jwe->ek_secret), 0))
+        {
+            CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
+            return false;
+        }
+        jwe->has_ek_secret = true;
+    }
+
+    if (scratch_len > INT_MAX || 1 != EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_RSA_N, &n)
+        || (int)scratch_len != BN_bn2binpad(n, scratch, (int)scratch_len)
+        || NULL
+               == EVP_Q_mac(NULL, "HMAC", NULL, "SHA512", NULL, jwe->ek_secret, sizeof(jwe->ek_secret), scratch, scratch_len, n_key,
+                            sizeof(n_key), &n_key_len)
+        || 1 != EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_RSA_E, &e)
+        || (int)scratch_len != BN_bn2binpad(e, scratch, (int)scratch_len)
+        || NULL
+               == EVP_Q_mac(NULL, "HMAC", NULL, "SHA512", NULL, n_key, n_key_len, scratch, scratch_len, mac_key, sizeof(mac_key),
+                            &mac_key_len)
+        || NULL
+               == EVP_Q_mac(NULL, "HMAC", NULL, "SHA512", NULL, mac_key, mac_key_len, recipient->enc_key.raw,
+                            recipient->enc_key.raw_len, substitute, EVP_MAX_MD_SIZE, &substitute_len)
+        || EVP_MAX_MD_SIZE != substitute_len)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
+        goto rsa1_5_substitute_cleanup;
+    }
+    retval = true;
+
+rsa1_5_substitute_cleanup:
+    BN_free(e);
+    BN_free(n);
+    _cjose_cleanse(n_key, sizeof(n_key));
+    _cjose_cleanse(mac_key, sizeof(mac_key));
+
+    return retval;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// RFC 7516 section 11.5, against the attacks of RFC 3218 on this algorithm:
+// "the recipient MUST NOT distinguish between format, padding, and length
+// errors of encrypted keys. It is strongly recommended, in the event of
+// receiving an improperly formatted key, that the recipient substitute a
+// randomly generated CEK and proceed to the next step". An encrypted key that
+// does not give a key is therefore not reported here: the content is
+// decrypted with a key that stands in for it, and that fails the way it does
+// for a wrong key, which is the single error section 11.4 asks for. Nothing
+// that this function reports depends on the encrypted key
 static bool _cjose_jwe_decrypt_ek_rsa1_5(_jwe_int_recipient_t *recipient, cjose_jwe_t *jwe, const cjose_jwk_t *jwk, cjose_err *err)
 {
-    return _cjose_jwe_decrypt_ek_rsa_padding(recipient, jwe, jwk, RSA_PKCS1_PADDING, NULL, err);
+    uint8_t substitute[EVP_MAX_MD_SIZE];
+    uint8_t *buf = NULL;
+    size_t buflen = 0;
+    EVP_PKEY_CTX *ctx = NULL;
+    bool retval = false;
+
+    if (NULL == jwe || NULL == jwk)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        return false;
+    }
+
+    // jwk must be RSA, and hold the private key
+    if (jwk->kty != CJOSE_JWK_KTY_RSA || !_cjose_jwk_rsa_has_private(jwk))
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        return false;
+    }
+    EVP_PKEY *key = _cjose_jwk_rsa_key(jwk);
+
+    // pin the expected CEK length from the enc header
+    _cjose_release_cek(&jwe->cek, jwe->cek_len);
+    if (!jwe->fns.set_cek(jwe, NULL, false, err))
+    {
+        return false;
+    }
+
+    // the scratch buffer takes whatever the encrypted key decrypts to, which
+    // is up to the size of the modulus; a content encryption key is read from
+    // it in full below. No RSA key that cjose makes is small enough for this
+    buflen = EVP_PKEY_get_size(key);
+    if (buflen < jwe->cek_len || sizeof(substitute) < jwe->cek_len)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        goto decrypt_ek_rsa1_5_cleanup;
+    }
+    if (!_cjose_jwe_malloc(buflen, false, &buf, err)
+        || !_cjose_jwe_rsa1_5_substitute(jwe, recipient, key, buf, buflen, substitute, err))
+    {
+        goto decrypt_ek_rsa1_5_cleanup;
+    }
+
+    // an encrypted key that is not of the size of the modulus is not
+    // decrypted, and that is all that its length, which anyone can see, has
+    // a part in
+    size_t plain_len = buflen;
+    int rc = 0;
+    if (recipient->enc_key.raw_len == buflen)
+    {
+        ctx = EVP_PKEY_CTX_new(key, NULL);
+        if (NULL == ctx || EVP_PKEY_decrypt_init(ctx) != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) != 1)
+        {
+            CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
+            goto decrypt_ek_rsa1_5_cleanup;
+        }
+
+        // what OpenSSL has to say about the encrypted key does not stay on
+        // its error queue, from where it would get into the message of the
+        // error that follows
+        ERR_set_mark();
+        rc = EVP_PKEY_decrypt(ctx, buf, &plain_len, recipient->enc_key.raw, recipient->enc_key.raw_len);
+        ERR_pop_to_mark();
+    }
+
+    // the decrypted key if there is one of the right size, the key that
+    // stands in for it if not, through a mask and without a branch on which
+    // of the two it is. OpenSSL does not say what it leaves in the length
+    // when it fails, so both are asked. The mask is read from a volatile:
+    // a compiler that knows it to be all ones or all zeros may read from
+    // one of the two buffers only, and which one is then a matter of what
+    // the encrypted key gave
+    const unsigned int good = (unsigned int)(1 == rc) & (unsigned int)(plain_len == jwe->cek_len);
+    volatile unsigned int barrier = good;
+    const uint8_t mask = (uint8_t)(0U - barrier);
+    for (size_t i = 0; i < jwe->cek_len; i++)
+    {
+        jwe->cek[i] = (uint8_t)((buf[i] & mask) | (substitute[i] & (uint8_t)~mask));
+    }
+    retval = true;
+
+decrypt_ek_rsa1_5_cleanup:
+    EVP_PKEY_CTX_free(ctx);
+    _cjose_cleanse_dealloc(buf, buflen);
+    _cjose_cleanse(substitute, sizeof(substitute));
+
+    return retval;
 }
 #endif // HAVE_RSA_PKCS1_PADDING
 
@@ -2859,6 +3028,9 @@ void cjose_jwe_release(cjose_jwe_t *jwe)
     // jwe->dat holds decrypted plaintext when the caller has not taken
     // ownership of it (e.g. after a failed decrypt); wipe it before release
     _cjose_cleanse_dealloc(jwe->dat, jwe->dat_len);
+#ifdef HAVE_RSA_PKCS1_PADDING
+    _cjose_cleanse(jwe->ek_secret, sizeof(jwe->ek_secret));
+#endif
     cjose_get_dealloc()(jwe);
 }
 
