@@ -895,6 +895,154 @@ START_TEST(test_cjose_jwe_import_invalid_serialization)
 }
 END_TEST
 
+// allocators that fail every request for one size
+static size_t _fail_alloc_size = 0;
+static size_t _fail_alloc_hits = 0;
+
+static void *_fail_alloc(size_t n)
+{
+    if (0 != _fail_alloc_size && n == _fail_alloc_size)
+    {
+        _fail_alloc_hits++;
+        return NULL;
+    }
+    return malloc(n);
+}
+
+static void *_fail_realloc(void *p, size_t n) { return realloc(p, n); }
+
+static void _fail_dealloc(void *p) { free(p); }
+
+// the recipients of a JWE are counted before they are allocated, and a JWE
+// whose recipients could not be allocated was released by walking that many
+// of them
+START_TEST(test_cjose_jwe_recipients_not_allocated)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+    ck_assert(NULL != jwk);
+
+    // one recipient in the compact serialization, three in the JSON one
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A128KW, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_jwe_t *jwe = cjose_jwe_encrypt(jwk, hdr, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed: %s", err.message);
+    char *compact = cjose_jwe_export(jwe, &err);
+    ck_assert(NULL != compact);
+    cjose_jwe_release(jwe);
+
+    cjose_header_t *protected_header = cjose_header_new(&err);
+    ck_assert(cjose_header_set(protected_header, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_header_t *recipient_header = cjose_header_new(&err);
+    ck_assert(cjose_header_set(recipient_header, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A128KW, &err));
+    cjose_jwe_recipient_t recipients[] = { { jwk, recipient_header }, { jwk, recipient_header }, { jwk, recipient_header } };
+    jwe = cjose_jwe_encrypt_multi(recipients, 3, protected_header, NULL, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt_multi failed: %s", err.message);
+    char *json = cjose_jwe_export_json(jwe, &err);
+    ck_assert(NULL != json);
+    cjose_jwe_release(jwe);
+
+    // the failing size is taken back before anything is asserted, so that a
+    // failed assertion does not leave it behind for the tests that follow
+    cjose_set_alloc_funcs(_fail_alloc, _fail_realloc, _fail_dealloc);
+
+    memset(&err, 0, sizeof(err));
+    _fail_alloc_hits = 0;
+    _fail_alloc_size = sizeof(_jwe_int_recipient_t);
+    jwe = cjose_jwe_import(compact, strlen(compact), &err);
+    _fail_alloc_size = 0;
+    ck_assert_msg(NULL == jwe, "cjose_jwe_import succeeded without its recipient");
+    ck_assert_int_eq(CJOSE_ERR_NO_MEMORY, err.code);
+    ck_assert_int_eq(1, _fail_alloc_hits);
+
+    memset(&err, 0, sizeof(err));
+    _fail_alloc_hits = 0;
+    _fail_alloc_size = 3 * sizeof(_jwe_int_recipient_t);
+    jwe = cjose_jwe_import_json(json, strlen(json), &err);
+    _fail_alloc_size = 0;
+    ck_assert_msg(NULL == jwe, "cjose_jwe_import_json succeeded without its recipients");
+    ck_assert_int_eq(CJOSE_ERR_NO_MEMORY, err.code);
+    ck_assert_int_eq(1, _fail_alloc_hits);
+
+    memset(&err, 0, sizeof(err));
+    _fail_alloc_hits = 0;
+    _fail_alloc_size = 3 * sizeof(_jwe_int_recipient_t);
+    jwe = cjose_jwe_encrypt_multi(recipients, 3, protected_header, NULL, plain, sizeof(plain) - 1, &err);
+    _fail_alloc_size = 0;
+    ck_assert_msg(NULL == jwe, "cjose_jwe_encrypt_multi succeeded without its recipients");
+    ck_assert_int_eq(CJOSE_ERR_NO_MEMORY, err.code);
+    ck_assert_int_eq(1, _fail_alloc_hits);
+
+    cjose_set_alloc_funcs(NULL, NULL, NULL);
+
+    cjose_get_dealloc()(json);
+    cjose_get_dealloc()(compact);
+    cjose_header_release(recipient_header);
+    cjose_header_release(protected_header);
+    cjose_header_release(hdr);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
+// RAND_set0_public arrived with OpenSSL 3.1
+#if OPENSSL_VERSION_NUMBER >= 0x30100000L
+// a content encryption key or an IV that could not be drawn was freed where
+// it was allocated and freed again with the JWE, which still pointed at it
+START_TEST(test_cjose_jwe_encrypt_random_failure)
+{
+    cjose_err err_kw, err_dir, err;
+    static const uint8_t plain[] = "Setec Astronomy";
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+    ck_assert(NULL != jwk);
+
+    // AES Key Wrap draws a content encryption key first, Direct Encryption
+    // has the key for one and draws the IV only
+    cjose_header_t *hdr_kw = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr_kw, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A128KW, &err));
+    ck_assert(cjose_header_set(hdr_kw, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_header_t *hdr_dir = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr_dir, CJOSE_HDR_ALG, CJOSE_HDR_ALG_DIR, &err));
+    ck_assert(cjose_header_set(hdr_dir, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+
+    // the test random number generator of OpenSSL generates nothing until it
+    // is set up to
+    EVP_RAND *rand = EVP_RAND_fetch(NULL, "TEST-RAND", NULL);
+    ck_assert(NULL != rand);
+    EVP_RAND_CTX *ctx = EVP_RAND_CTX_new(rand, NULL);
+    EVP_RAND_free(rand);
+    ck_assert(NULL != ctx);
+
+    // it is the public generator of this thread for these two calls only:
+    // OpenSSL owns it from here and makes its own again when it finds none
+    memset(&err_kw, 0, sizeof(err_kw));
+    memset(&err_dir, 0, sizeof(err_dir));
+    ck_assert(1 == RAND_set0_public(NULL, ctx));
+    cjose_jwe_t *jwe_kw = cjose_jwe_encrypt(jwk, hdr_kw, plain, sizeof(plain) - 1, &err_kw);
+    cjose_jwe_t *jwe_dir = cjose_jwe_encrypt(jwk, hdr_dir, plain, sizeof(plain) - 1, &err_dir);
+    ck_assert(1 == RAND_set0_public(NULL, NULL));
+    ERR_clear_error();
+
+    ck_assert_msg(NULL == jwe_kw, "encrypted without a content encryption key");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err_kw.code);
+    ck_assert_msg(NULL == jwe_dir, "encrypted without an IV");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err_dir.code);
+
+    // and with the generator back
+    jwe_kw = cjose_jwe_encrypt(jwk, hdr_kw, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe_kw, "cjose_jwe_encrypt failed: %s", err.message);
+    cjose_jwe_release(jwe_kw);
+
+    cjose_header_release(hdr_dir);
+    cjose_header_release(hdr_kw);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+#endif
+
 START_TEST(test_cjose_jwe_decrypt_bad_params)
 {
     cjose_err err;
@@ -2663,6 +2811,10 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_import_export_compare);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_after_export);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_invalid_serialization);
+    tcase_add_test(tc_jwe, test_cjose_jwe_recipients_not_allocated);
+#if OPENSSL_VERSION_NUMBER >= 0x30100000L
+    tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_random_failure);
+#endif
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_bad_params);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_dir_key_of_the_call);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_no_cek_after_failure);
