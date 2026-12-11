@@ -8,8 +8,8 @@ URL:            https://github.com/cisco/cjose
 Source0:        cjose-%{version}.tar.gz
 
 BuildRoot:      %{_tmppath}/cjose-%{version}-%{release}-build
-Requires:       openssl >= 3.0.0, jansson
-BuildRequires:  cmake, openssl-devel >= 3.0.0, jansson-devel, check-devel
+Requires:       openssl >= 3.0.0, jansson >= 2.8
+BuildRequires:  cmake, openssl-devel >= 3.0.0, jansson-devel >= 2.8, check-devel
 
 %define _topdir /opt/rpmbuild
 %define debug_package %{nil}
