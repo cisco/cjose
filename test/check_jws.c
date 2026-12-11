@@ -200,7 +200,11 @@ static void _self_sign_self_verify_all_algs(const uint8_t *plain, size_t plain_l
     _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_HS384, err);
     _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_HS512, err);
     _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_ES256, err);
-    _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_ES256K, err);
+    // with a FIPS provider alone there is no secp256k1
+    if (!cjose_test_fips())
+    {
+        _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_ES256K, err);
+    }
     _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_ES384, err);
     _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_ES512, err);
     _self_sign_self_verify(plain, plain_len, CJOSE_HDR_ALG_ED25519, err);
@@ -2342,13 +2346,13 @@ Suite *cjose_jws_suite(void)
     tcase_add_test(tc_jws, test_cjose_jws_verify_rs256);
     tcase_add_test(tc_jws, test_cjose_jws_verify_rs384);
     tcase_add_test(tc_jws, test_cjose_jws_verify_ec256);
-    tcase_add_test(tc_jws, test_cjose_jws_verify_es256k);
-    tcase_add_test(tc_jws, test_cjose_jws_es256k_rejects_wrong_curve);
-    tcase_add_test(tc_jws, test_cjose_jws_ecdsa_curve_of_alg);
+    tcase_add_test_no_fips(tc_jws, test_cjose_jws_verify_es256k);
+    tcase_add_test_no_fips(tc_jws, test_cjose_jws_es256k_rejects_wrong_curve);
+    tcase_add_test_no_fips(tc_jws, test_cjose_jws_ecdsa_curve_of_alg);
     tcase_add_test(tc_jws, test_cjose_jws_verify_ed25519);
     tcase_add_test(tc_jws, test_cjose_jws_sign_ed25519);
     tcase_add_test(tc_jws, test_cjose_jws_sign_verify_ed448);
-    tcase_add_test(tc_jws, test_cjose_jws_ed25519_rejects_wrong_key);
+    tcase_add_test_no_fips(tc_jws, test_cjose_jws_ed25519_rejects_wrong_key);
     tcase_add_test(tc_jws, test_cjose_jws_eddsa_deprecated);
     tcase_add_test(tc_jws, test_cjose_jws_verify_ed25519_sig_bad_length);
     tcase_add_test(tc_jws, test_cjose_jws_sign_with_bad_header);

@@ -223,7 +223,12 @@ static void _self_encrypt_self_decrypt(const uint8_t *plain1, size_t plain1_len)
     _self_encrypt_self_decrypt_with_key(CJOSE_HDR_ALG_RSA_OAEP_256, CJOSE_HDR_ENC_A256CBC_HS512, JWK_RSA, plain1, plain1_len);
 
 #ifdef HAVE_RSA_PKCS1_PADDING
-    _self_encrypt_self_decrypt_with_key(CJOSE_HDR_ALG_RSA1_5, CJOSE_HDR_ENC_A256GCM, JWK_RSA, plain1, plain1_len);
+    // a FIPS provider that was installed with -pedantic refuses to encrypt
+    // with the padding
+    if (!cjose_test_fips())
+    {
+        _self_encrypt_self_decrypt_with_key(CJOSE_HDR_ALG_RSA1_5, CJOSE_HDR_ENC_A256GCM, JWK_RSA, plain1, plain1_len);
+    }
 #endif
 
     _self_encrypt_self_decrypt_with_key(CJOSE_HDR_ALG_DIR, CJOSE_HDR_ENC_A128GCM, JWK_OCT_16, plain1, plain1_len);
@@ -2677,7 +2682,9 @@ START_TEST(test_cjose_jwe_multiple_recipients)
 #endif // HAVE_RSA_PKCS1_PADDING
 
 #ifdef HAVE_RSA_PKCS1_PADDING
-    const char *algs[2] = { CJOSE_HDR_ALG_RSA_OAEP, CJOSE_HDR_ALG_RSA1_5 };
+    // RSA-OAEP for both recipients as well where a FIPS provider that was
+    // installed with -pedantic refuses to encrypt with the padding of RSA1_5
+    const char *algs[2] = { CJOSE_HDR_ALG_RSA_OAEP, cjose_test_fips() ? CJOSE_HDR_ALG_RSA_OAEP : CJOSE_HDR_ALG_RSA1_5 };
 #else
     // RSA1_5 is compiled out: exercise the multi-recipient path with RSA-OAEP for both recipients
     const char *algs[2] = { CJOSE_HDR_ALG_RSA_OAEP, CJOSE_HDR_ALG_RSA_OAEP };
@@ -4086,7 +4093,17 @@ START_TEST(test_cjose_jwe_pbes2_interop)
         { JWE_PBES2_HS256_A128KW_P2C_100, CJOSE_HDR_ALG_PBES2_HS256_A128KW },
 #endif
     };
-    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++)
+    size_t nvectors = sizeof(vectors) / sizeof(vectors[0]);
+#ifdef CJOSE_TEST_PBES2_LOW_P2C
+    // the last vector has 100 iterations, and OpenSSL 4.0 and newer hold
+    // PKCS5_PBKDF2_HMAC to the lower bounds of a FIPS provider, which has
+    // 1000 for them: it is left out with a FIPS provider alone
+    if (cjose_test_fips())
+    {
+        nvectors--;
+    }
+#endif
+    for (size_t i = 0; i < nvectors; i++)
     {
         cjose_jwe_t *jwe = cjose_jwe_import(vectors[i].jwe, strlen(vectors[i].jwe), &err);
         ck_assert_msg(NULL != jwe, "cjose_jwe_import failed (%zu): %s", i, err.message);
@@ -4454,9 +4471,9 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_generated_params);
     tcase_add_test(tc_jwe, test_cjose_jwe_json_header_rules);
     tcase_add_test(tc_jwe, test_cjose_jwe_aes_gcm_kw_interop);
-    tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_okp_self_encrypt_self_decrypt);
-    tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_okp_interop);
-    tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_okp_bad_params);
+    tcase_add_test_no_fips(tc_jwe, test_cjose_jwe_ecdh_es_okp_self_encrypt_self_decrypt);
+    tcase_add_test_no_fips(tc_jwe, test_cjose_jwe_ecdh_es_okp_interop);
+    tcase_add_test_no_fips(tc_jwe, test_cjose_jwe_ecdh_es_okp_bad_params);
     tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_private_epk);
     tcase_add_test(tc_jwe, test_cjose_jwe_aes_kw_key_size);
     tcase_add_test(tc_jwe, test_cjose_jwe_pbes2_self_encrypt_self_decrypt);
@@ -4475,7 +4492,7 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_import_data_after_padding);
     tcase_add_test(tc_jwe, test_cjose_jwe_recipients_not_allocated);
 #if OPENSSL_VERSION_NUMBER >= 0x30100000L
-    tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_random_failure);
+    tcase_add_test_no_fips(tc_jwe, test_cjose_jwe_encrypt_random_failure);
 #endif
     tcase_add_test(tc_jwe, test_cjose_jwe_import_invalid_serialization);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_bad_params);
