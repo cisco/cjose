@@ -20,6 +20,12 @@ jobs:
     # release series from source and tests against it, plus 3.0.7: the release
     # RHEL 9 is based on and the last 3.0.x whose EdDSA signing dereferences a
     # missing private key instead of failing (guarded in 3.0.8).
+    # RSA1_5 is compiled in on all of them, although it is off by default: a
+    # badly padded RSA1_5 encrypted key fails to decrypt in OpenSSL before 3.2
+    # and decrypts to a message that OpenSSL makes up for it from 3.2 on
+    # (implicit rejection), and cjose has to treat the two alike. The Build
+    # and Archs workflows compile it in with the OpenSSL of the platform only.
+    # The build without it is built and tested beside it.
     strategy:
       fail-fast: false
       matrix:
@@ -78,7 +84,7 @@ jobs:
         esac
         make install_sw
     - name: Configure
-      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX"
+      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" -DCJOSE_ENABLE_RSA1_5=ON
     - name: Build
       run: cmake --build build --parallel
     - name: Check which OpenSSL the tests load
@@ -87,3 +93,11 @@ jobs:
         ldd build/check_cjose | grep -F "$OPENSSL_PREFIX/lib/libcrypto"
     - name: Test
       run: ctest --test-dir build --output-on-failure
+    # The build without RSA1_5, in a directory of its own: the other workflows
+    # have it with the OpenSSL of the platform only.
+    - name: Build and test without RSA1_5
+      run: |
+        cmake -S . -B build-default -DCMAKE_BUILD_TYPE=Debug -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX"
+        cmake --build build-default --parallel
+        ldd build-default/check_cjose | grep -F "$OPENSSL_PREFIX/lib/libcrypto"
+        ctest --test-dir build-default --output-on-failure
