@@ -3378,6 +3378,95 @@ START_TEST(test_cjose_jwe_ecdh_es_private_epk)
 }
 END_TEST
 
+// import a single-recipient JSON JWE whose "alg" is not in the protected
+// header, decrypt it through both cjose_jwe_decrypt and cjose_jwe_decrypt_multi
+// and check the plaintext
+static void _aes_kw_decrypt_json_ok(const char *json, const char *key, const uint8_t *expected, size_t expected_len)
+{
+    cjose_err err;
+    memset(&err, 0, sizeof(err));
+    cjose_jwk_t *jwk = cjose_jwk_import(key, strlen(key), &err);
+    ck_assert(NULL != jwk);
+
+    for (int multi = 0; multi < 2; multi++)
+    {
+        memset(&err, 0, sizeof(err));
+        cjose_jwe_t *jwe = cjose_jwe_import_json(json, strlen(json), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed: %s", err.message);
+        ck_assert(NULL == cjose_header_get(cjose_jwe_get_protected(jwe), CJOSE_HDR_ALG, NULL));
+        size_t plain_len = 0;
+        memset(&err, 0, sizeof(err));
+        uint8_t *plain = multi ? cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_fixed, jwk, &plain_len, &err)
+                               : cjose_jwe_decrypt(jwe, jwk, &plain_len, &err);
+        ck_assert_msg(NULL != plain, "%s failed: %s", multi ? "cjose_jwe_decrypt_multi" : "cjose_jwe_decrypt", err.message);
+        ck_assert_int_eq(expected_len, plain_len);
+        ck_assert(0 == memcmp(expected, plain, plain_len));
+        cjose_get_dealloc()(plain);
+        cjose_jwe_release(jwe);
+    }
+
+    cjose_jwk_release(jwk);
+}
+
+static void _aes_kw_decrypt_json_expect(const char *json, const char *key, cjose_errcode expected)
+{
+    cjose_err err;
+    memset(&err, 0, sizeof(err));
+    cjose_jwk_t *jwk = cjose_jwk_import(key, strlen(key), &err);
+    ck_assert(NULL != jwk);
+
+    for (int multi = 0; multi < 2; multi++)
+    {
+        memset(&err, 0, sizeof(err));
+        cjose_jwe_t *jwe = cjose_jwe_import_json(json, strlen(json), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed: %s", err.message);
+        ck_assert(NULL == cjose_header_get(cjose_jwe_get_protected(jwe), CJOSE_HDR_ALG, NULL));
+        size_t plain_len = 0;
+        memset(&err, 0, sizeof(err));
+        uint8_t *plain = multi ? cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator_fixed, jwk, &plain_len, &err)
+                               : cjose_jwe_decrypt(jwe, jwk, &plain_len, &err);
+        ck_assert_msg(NULL == plain, "%s succeeded unexpectedly", multi ? "cjose_jwe_decrypt_multi" : "cjose_jwe_decrypt");
+        ck_assert_int_eq(expected, err.code);
+        cjose_jwe_release(jwe);
+    }
+
+    cjose_jwk_release(jwk);
+}
+
+static void _aes_kw_decrypt_json_multi_ok(const char *json, cjose_jwk_t *jwk, const uint8_t *expected, size_t expected_len)
+{
+    cjose_err err;
+    memset(&err, 0, sizeof(err));
+    cjose_jwe_t *jwe = cjose_jwe_import_json(json, strlen(json), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed: %s", err.message);
+    ck_assert(NULL == cjose_header_get(cjose_jwe_get_protected(jwe), CJOSE_HDR_ALG, NULL));
+    cjose_jwe_recipient_t loc[] = { { jwk, NULL }, { NULL, NULL } };
+    size_t plain_len = 0;
+    memset(&err, 0, sizeof(err));
+    uint8_t *plain = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator, loc, &plain_len, &err);
+    ck_assert_msg(NULL != plain, "cjose_jwe_decrypt_multi failed: %s", err.message);
+    ck_assert_int_eq(expected_len, plain_len);
+    ck_assert(0 == memcmp(expected, plain, plain_len));
+    cjose_get_dealloc()(plain);
+    cjose_jwe_release(jwe);
+}
+
+static void _aes_kw_decrypt_json_multi_expect(const char *json, cjose_jwk_t *jwk, cjose_errcode expected)
+{
+    cjose_err err;
+    memset(&err, 0, sizeof(err));
+    cjose_jwe_t *jwe = cjose_jwe_import_json(json, strlen(json), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed: %s", err.message);
+    ck_assert(NULL == cjose_header_get(cjose_jwe_get_protected(jwe), CJOSE_HDR_ALG, NULL));
+    cjose_jwe_recipient_t loc[] = { { jwk, NULL }, { NULL, NULL } };
+    size_t plain_len = 0;
+    memset(&err, 0, sizeof(err));
+    uint8_t *plain = cjose_jwe_decrypt_multi(jwe, cjose_multi_key_locator, loc, &plain_len, &err);
+    ck_assert_msg(NULL == plain, "cjose_jwe_decrypt_multi succeeded unexpectedly");
+    ck_assert_int_eq(expected, err.code);
+    cjose_jwe_release(jwe);
+}
+
 // RFC 7518 section 4.4: A128KW, A192KW and A256KW wrap with a key of 128, 192
 // and 256 bits. The size of the key alone chose the cipher, so that a key of
 // any of the three sizes encrypted and decrypted under any of the three names
@@ -3425,7 +3514,8 @@ START_TEST(test_cjose_jwe_aes_kw_key_size)
     }
 
     // wherever the "alg" is: in the per-recipient header and in the shared
-    // unprotected one the key of the size it names encrypts and no other
+    // unprotected one the key of the size it names encrypts and decrypts, and
+    // no other
     for (int shared = 0; shared < 2; shared++)
     {
         cjose_header_t *protected_header = cjose_header_new(&err);
@@ -3444,6 +3534,34 @@ START_TEST(test_cjose_jwe_aes_kw_key_size)
             {
                 ck_assert_msg(NULL != jwe, "A192KW in the %s header did not encrypt with a key of 192 bits: %s",
                               shared ? "shared" : "per-recipient", err.message);
+                char *json = cjose_jwe_export_json(jwe, &err);
+                ck_assert_msg(NULL != json, "cjose_jwe_export_json failed: %s", err.message);
+
+                const char *placed = shared ? "unprotected" : "header";
+                const char *absent = shared ? "header" : "unprotected";
+                json_t *form = json_loads(json, 0, NULL);
+                ck_assert(NULL != form);
+                ck_assert_str_eq(CJOSE_HDR_ALG_A192KW,
+                                 json_string_value(json_object_get(json_object_get(form, placed), CJOSE_HDR_ALG)));
+                ck_assert(NULL == json_object_get(form, absent));
+
+                // matching key decrypts, wrong sizes are refused
+                _aes_kw_decrypt_json_ok(json, keys[1], plain, sizeof(plain) - 1);
+                _aes_kw_decrypt_json_expect(json, keys[0], CJOSE_ERR_INVALID_ARG);
+                _aes_kw_decrypt_json_expect(json, keys[2], CJOSE_ERR_INVALID_ARG);
+
+                // changing the unprotected "alg" to A256KW leaves the wrapped
+                // CEK and the GCM tag valid, so the 192-bit key that wrapped
+                // the CEK would decrypt it unless decryption checks the size
+                // against that header
+                ck_assert(0
+                          == json_object_set_new(json_object_get(form, placed), CJOSE_HDR_ALG, json_string(CJOSE_HDR_ALG_A256KW)));
+                char *retagged = json_dumps(form, JSON_COMPACT);
+                ck_assert(NULL != retagged);
+                _aes_kw_decrypt_json_expect(retagged, keys[1], CJOSE_ERR_INVALID_ARG);
+                cjose_get_dealloc()(retagged);
+                json_decref(form);
+                cjose_get_dealloc()(json);
                 cjose_jwe_release(jwe);
             }
             else
@@ -3456,6 +3574,135 @@ START_TEST(test_cjose_jwe_aes_kw_key_size)
         }
         cjose_header_release(alg_header);
         cjose_header_release(protected_header);
+    }
+
+    // general multi-recipient JSON serialization with per-recipient "alg"
+    // values: each recipient decrypts with its matching key size and refuses
+    // another size, including when the header is relabelled to another alg
+    {
+        cjose_jwk_t *jwk16 = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+        cjose_jwk_t *jwk32 = cjose_jwk_import(JWK_OCT_32, strlen(JWK_OCT_32), &err);
+        cjose_jwk_t *wrong32 = cjose_jwk_import(JWK_OCT_32, strlen(JWK_OCT_32), &err);
+        cjose_jwk_t *wrong16 = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+        ck_assert(NULL != jwk16 && NULL != jwk32 && NULL != wrong32 && NULL != wrong16);
+        ck_assert(cjose_jwk_set_kid(jwk16, "k16", 3, &err));
+        ck_assert(cjose_jwk_set_kid(jwk32, "k32", 3, &err));
+        ck_assert(cjose_jwk_set_kid(wrong32, "k16", 3, &err));
+        ck_assert(cjose_jwk_set_kid(wrong16, "k32", 3, &err));
+
+        cjose_header_t *protected_header = cjose_header_new(&err);
+        ck_assert(cjose_header_set(protected_header, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+        cjose_header_t *hdr16 = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr16, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A128KW, &err));
+        ck_assert(cjose_header_set(hdr16, CJOSE_HDR_KID, "k16", &err));
+        cjose_header_t *hdr32 = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr32, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A256KW, &err));
+        ck_assert(cjose_header_set(hdr32, CJOSE_HDR_KID, "k32", &err));
+        cjose_jwe_recipient_t recipients[] = { { jwk16, hdr16 }, { jwk32, hdr32 } };
+
+        memset(&err, 0, sizeof(err));
+        cjose_jwe_t *jwe = cjose_jwe_encrypt_multi(recipients, 2, protected_header, NULL, plain, sizeof(plain) - 1, &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt_multi failed: %s", err.message);
+        char *json = cjose_jwe_export_json(jwe, &err);
+        ck_assert_msg(NULL != json, "cjose_jwe_export_json failed: %s", err.message);
+        cjose_jwe_release(jwe);
+
+        json_t *form = json_loads(json, 0, NULL);
+        ck_assert(NULL != form);
+        json_t *recs = json_object_get(form, "recipients");
+        ck_assert(json_is_array(recs) && 2 == json_array_size(recs));
+        ck_assert(NULL == json_object_get(form, "unprotected"));
+        ck_assert_str_eq(CJOSE_HDR_ALG_A128KW,
+                         json_string_value(json_object_get(json_object_get(json_array_get(recs, 0), "header"), CJOSE_HDR_ALG)));
+        ck_assert_str_eq(CJOSE_HDR_ALG_A256KW,
+                         json_string_value(json_object_get(json_object_get(json_array_get(recs, 1), "header"), CJOSE_HDR_ALG)));
+
+        _aes_kw_decrypt_json_multi_ok(json, jwk16, plain, sizeof(plain) - 1);
+        _aes_kw_decrypt_json_multi_ok(json, jwk32, plain, sizeof(plain) - 1);
+        _aes_kw_decrypt_json_multi_expect(json, wrong32, CJOSE_ERR_INVALID_ARG);
+        _aes_kw_decrypt_json_multi_expect(json, wrong16, CJOSE_ERR_INVALID_ARG);
+
+        ck_assert(0
+                  == json_object_set_new(json_object_get(json_array_get(recs, 1), "header"), CJOSE_HDR_ALG,
+                                         json_string(CJOSE_HDR_ALG_A128KW)));
+        char *retagged = json_dumps(form, JSON_COMPACT);
+        ck_assert(NULL != retagged);
+        _aes_kw_decrypt_json_multi_expect(retagged, jwk32, CJOSE_ERR_INVALID_ARG);
+
+        cjose_get_dealloc()(retagged);
+        json_decref(form);
+        cjose_get_dealloc()(json);
+        cjose_header_release(hdr32);
+        cjose_header_release(hdr16);
+        cjose_header_release(protected_header);
+        cjose_jwk_release(wrong16);
+        cjose_jwk_release(wrong32);
+        cjose_jwk_release(jwk32);
+        cjose_jwk_release(jwk16);
+    }
+
+    // general multi-recipient JSON serialization with "alg" in the shared
+    // unprotected header
+    {
+        cjose_jwk_t *jwk0 = cjose_jwk_import(JWK_OCT_24, strlen(JWK_OCT_24), &err);
+        cjose_jwk_t *jwk1 = cjose_jwk_create_oct_random(192, &err);
+        cjose_jwk_t *wrong16 = cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err);
+        cjose_jwk_t *wrong32 = cjose_jwk_import(JWK_OCT_32, strlen(JWK_OCT_32), &err);
+        ck_assert(NULL != jwk0 && NULL != jwk1 && NULL != wrong16 && NULL != wrong32);
+        ck_assert(cjose_jwk_set_kid(jwk0, "r0", 2, &err));
+        ck_assert(cjose_jwk_set_kid(jwk1, "r1", 2, &err));
+        ck_assert(cjose_jwk_set_kid(wrong16, "r1", 2, &err));
+        ck_assert(cjose_jwk_set_kid(wrong32, "r1", 2, &err));
+
+        cjose_header_t *protected_header = cjose_header_new(&err);
+        ck_assert(cjose_header_set(protected_header, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+        cjose_header_t *shared_header = cjose_header_new(&err);
+        ck_assert(cjose_header_set(shared_header, CJOSE_HDR_ALG, CJOSE_HDR_ALG_A192KW, &err));
+        cjose_header_t *hdr0 = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr0, CJOSE_HDR_KID, "r0", &err));
+        cjose_header_t *hdr1 = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr1, CJOSE_HDR_KID, "r1", &err));
+        cjose_jwe_recipient_t recipients[] = { { jwk0, hdr0 }, { jwk1, hdr1 } };
+
+        memset(&err, 0, sizeof(err));
+        cjose_jwe_t *jwe = cjose_jwe_encrypt_multi(recipients, 2, protected_header, shared_header, plain, sizeof(plain) - 1, &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt_multi failed: %s", err.message);
+        char *json = cjose_jwe_export_json(jwe, &err);
+        ck_assert_msg(NULL != json, "cjose_jwe_export_json failed: %s", err.message);
+        cjose_jwe_release(jwe);
+
+        json_t *form = json_loads(json, 0, NULL);
+        ck_assert(NULL != form);
+        json_t *recs = json_object_get(form, "recipients");
+        ck_assert(json_is_array(recs) && 2 == json_array_size(recs));
+        ck_assert_str_eq(CJOSE_HDR_ALG_A192KW,
+                         json_string_value(json_object_get(json_object_get(form, "unprotected"), CJOSE_HDR_ALG)));
+        for (size_t i = 0; i < 2; i++)
+        {
+            ck_assert(NULL == json_object_get(json_object_get(json_array_get(recs, i), "header"), CJOSE_HDR_ALG));
+        }
+
+        _aes_kw_decrypt_json_multi_ok(json, jwk0, plain, sizeof(plain) - 1);
+        _aes_kw_decrypt_json_multi_ok(json, jwk1, plain, sizeof(plain) - 1);
+        _aes_kw_decrypt_json_multi_expect(json, wrong16, CJOSE_ERR_INVALID_ARG);
+        _aes_kw_decrypt_json_multi_expect(json, wrong32, CJOSE_ERR_INVALID_ARG);
+
+        ck_assert(0 == json_object_set_new(json_object_get(form, "unprotected"), CJOSE_HDR_ALG, json_string(CJOSE_HDR_ALG_A256KW)));
+        char *retagged = json_dumps(form, JSON_COMPACT);
+        ck_assert(NULL != retagged);
+        _aes_kw_decrypt_json_multi_expect(retagged, jwk1, CJOSE_ERR_INVALID_ARG);
+
+        cjose_get_dealloc()(retagged);
+        json_decref(form);
+        cjose_get_dealloc()(json);
+        cjose_header_release(hdr1);
+        cjose_header_release(hdr0);
+        cjose_header_release(shared_header);
+        cjose_header_release(protected_header);
+        cjose_jwk_release(wrong32);
+        cjose_jwk_release(wrong16);
+        cjose_jwk_release(jwk1);
+        cjose_jwk_release(jwk0);
     }
 
     // and the key is an oct key: one on P-256 has the 256 bits of A256KW
