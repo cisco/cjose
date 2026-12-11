@@ -3057,6 +3057,198 @@ START_TEST(test_cjose_jwe_import_json_shared_unprotected)
 }
 END_TEST
 
+// RFC 7520 section 5: the plaintext of its encryption examples (Figure 72)
+static const char *RFC7520_PLAINTEXT = "You can trust us to stick with you through thick and thin\xe2\x80\x93"
+                                       "to the bitter end. And you can trust us to keep any secret of yours\xe2\x80\x93"
+                                       "closer than you keep it yourself. But you cannot trust us to let you face trouble "
+                                       "alone, and go off without a word. We are your friends, Frodo.";
+
+// RFC 7520 section 5.6, Direct Encryption with A128GCM: the key (Figure 130)
+// and the JWE in the JSON serialization (Figure 137)
+static const char *RFC7520_5_6_JWK
+    = "{\"kty\":\"oct\",\"kid\":\"77c7e2b8-6e13-45cf-8672-617b5b45243a\",\"use\":\"enc\",\"alg\":\"A128GCM\",\"k\":\""
+      "XctOhJAkA-pD9Lh7ZgW_2A\"}";
+static const char *RFC7520_5_6_JSON
+    = "{\"protected\":\"eyJhbGciOiJkaXIiLCJraWQiOiI3N2M3ZTJiOC02ZTEzLTQ1Y2YtODY3Mi02MTdiNWI0NTI0M2EiLCJlbmMiOiJBMTI4R"
+      "0NNIn0\",\"iv\":\"refa467QzzKx6QAB\",\"ciphertext\":\"JW_i_f52hww_ELQPGaYyeAB6HYGcR559l9TYnSovc23XJoBcW29rHP8y"
+      "ZOZG7YhLpT1bjFuvZPjQS-m0IFtVcXkZXdH_lr_FrdYt9HRUYkshtrMmIUAyGmUnd9zMDB2n0cRDIHAzFVeJUDxkUwVAE7_YGRPdcqMyiBoCO-"
+      "FBdE-Nceb4h3-FtBP-c_BIwCPTjb9o0SbdcdREEMJMyZBH8ySWMVi1gPD9yxi-aQpGbSv_F9N4IZAxscj5g-NJsUPbjk29-s7LJAGb15wEBtXp"
+      "hVCgyy53CoIKLHHeJHXex45Uz9aKZSRSInZI-wjsY0yu3cT4_aQ3i1o-tiE-F8Ios61EKgyIQ4CWao8PFMj8TTnp\",\"tag\":\"vbb32Xvll"
+      "ea2OtmHAdccRQ\"}";
+
+// RFC 7520 section 5.5, ECDH-ES with A128CBC-HS256: the recipient's key
+// (Figure 120) and the JWE in the JSON serialization (Figure 129)
+static const char *RFC7520_5_5_JWK
+    = "{\"kty\":\"EC\",\"kid\":\"meriadoc.brandybuck@buckland.example\",\"use\":\"enc\",\"crv\":\"P-256\",\"x\":\"Ze2"
+      "loSV3wrroKUN_4zhwGhCqo3Xhu1td4QjeQ5wIVR0\",\"y\":\"HlLtdXARY_f55A3fnzQbPcm6hgr34Mp8p-nuzQCE0Zw\",\"d\":\"r_kHy"
+      "Z-a06rmxM3yESK84r1otSg-aQcVStkRhA-iCM8\"}";
+static const char *RFC7520_5_5_JSON
+    = "{\"protected\":\"eyJhbGciOiJFQ0RILUVTIiwia2lkIjoibWVyaWFkb2MuYnJhbmR5YnVja0BidWNrbGFuZC5leGFtcGxlIiwiZXBrIjp7I"
+      "mt0eSI6IkVDIiwiY3J2IjoiUC0yNTYiLCJ4IjoibVBVS1RfYkFXR0hJaGcwVHBqanFWc1AxclhXUXVfdndWT0hIdE5rZFlvQSIsInkiOiI4QlF"
+      "Bc0ltR2VBUzQ2ZnlXdzVNaFlmR1RUMElqQnBGdzJTUzM0RHY0SXJzIn0sImVuYyI6IkExMjhDQkMtSFMyNTYifQ\",\"iv\":\"yc9N8v5sYyv"
+      "3iGQT926IUg\",\"ciphertext\":\"BoDlwPnTypYq-ivjmQvAYJLb5Q6l-F3LIgQomlz87yW4OPKbWE1zSTEFjDfhU9IPIOSA9Bml4m7iDFw"
+      "A-1ZXvHteLDtw4R1XRGMEsDIqAYtskTTmzmzNa-_q4F_evAPUmwlO-ZG45Mnq4uhM1fm_D9rBtWolqZSF3xGNNkpOMQKF1Cl8i8wjzRli7-IXg"
+      "yirlKQsbhhqRzkv8IcY6aHl24j03C-AR2le1r7URUhArM79BY8soZU0lzwI-sD5PZ3l4NDCCei9XkoIAfsXJWmySPoeRb2Ni5UZL4mYpvKDiwm"
+      "yzGd65KqVw7MsFfI_K767G9C9Azp73gKZD0DyUn1mn0WW5LmyX_yJ-3AROq8p1WZBfG-ZyJ6195_JGG2m9Csg\",\"tag\":\"WCCkNa-x4BeB"
+      "9hIDIfFuhg\"}";
+
+// RFC 7516 section 7.2.1 has the "encrypted_key" member absent when the
+// encrypted key is empty, as it is for Direct Encryption and ECDH-ES, and the
+// JSON serializations of the examples of RFC 7520 for the two have none. Such
+// a JWE was refused for the member it does not have, in the flattened syntax,
+// as RFC 7520 gives it, and in the general one. One with an empty
+// "encrypted_key", which cjose wrote before, is still taken, and one whose
+// member is not a string is not
+START_TEST(test_cjose_jwe_import_json_rfc7520)
+{
+    const char *const cases[][2] = {
+        { RFC7520_5_6_JWK, RFC7520_5_6_JSON },
+        { RFC7520_5_5_JWK, RFC7520_5_5_JSON },
+    };
+    const char *const variants[] = {
+        "no encrypted_key", "an empty encrypted_key", "encrypted_key null", "encrypted_key 0", "a recipient without encrypted_key",
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        cjose_err err;
+        cjose_jwk_t *jwk = cjose_jwk_import(cases[i][0], strlen(cases[i][0]), &err);
+        ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+
+        for (size_t v = 0; v < sizeof(variants) / sizeof(variants[0]); v++)
+        {
+            json_t *form = json_loads(cases[i][1], 0, NULL);
+            ck_assert(NULL != form);
+            ck_assert(NULL == json_object_get(form, "encrypted_key") && NULL == json_object_get(form, "recipients"));
+            json_t *value = (1 == v) ? json_string("") : (2 == v) ? json_null() : (3 == v) ? json_integer(0) : NULL;
+            if (NULL != value)
+            {
+                ck_assert(0 == json_object_set_new(form, "encrypted_key", value));
+            }
+            if (4 == v)
+            {
+                json_t *to = json_array();
+                ck_assert(NULL != to && 0 == json_array_append_new(to, json_object()));
+                ck_assert(0 == json_object_set_new(form, "recipients", to));
+            }
+            char *json = json_dumps(form, 0);
+            json_decref(form);
+            ck_assert(NULL != json);
+            cjose_jwe_t *jwe = cjose_jwe_import_json(json, strlen(json), &err);
+            cjose_get_dealloc()(json);
+            if (2 == v || 3 == v)
+            {
+                ck_assert_msg(NULL == jwe, "taken with %s (RFC 7520 example %zu)", variants[v], i);
+                continue;
+            }
+            ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed with %s (RFC 7520 example %zu): %s", variants[v], i,
+                          err.message);
+            size_t len = 0;
+            uint8_t *plain = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+            ck_assert_msg(NULL != plain, "cjose_jwe_decrypt failed with %s (RFC 7520 example %zu): %s", variants[v], i,
+                          err.message);
+            ck_assert_uint_eq(strlen(RFC7520_PLAINTEXT), len);
+            ck_assert(0 == memcmp(RFC7520_PLAINTEXT, plain, len));
+            cjose_get_dealloc()(plain);
+            cjose_jwe_release(jwe);
+        }
+        cjose_jwk_release(jwk);
+    }
+}
+END_TEST
+
+// cjose_jwe_export_json writes "encrypted_key" for an encrypted key that is
+// not empty, and no such member for one that is (RFC 7516 section 7.2.1); it
+// wrote an empty one. Whatever it writes cjose_jwe_import_json takes
+START_TEST(test_cjose_jwe_export_json_encrypted_key)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    const char *const cases[][3] = {
+        { CJOSE_HDR_ALG_DIR, CJOSE_HDR_ENC_A128GCM, JWK_OCT_16 },
+        { CJOSE_HDR_ALG_ECDH_ES, CJOSE_HDR_ENC_A128GCM, JWK_EC },
+        { CJOSE_HDR_ALG_A128KW, CJOSE_HDR_ENC_A128GCM, JWK_OCT_16 },
+        { CJOSE_HDR_ALG_RSA_OAEP, CJOSE_HDR_ENC_A256GCM, JWK_RSA },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        const char *alg = cases[i][0];
+        const bool empty = (0 == strcmp(alg, CJOSE_HDR_ALG_DIR) || 0 == strcmp(alg, CJOSE_HDR_ALG_ECDH_ES));
+        cjose_jwk_t *jwk = cjose_jwk_import(cases[i][2], strlen(cases[i][2]), &err);
+        ck_assert(NULL != jwk);
+        cjose_header_t *hdr = cjose_header_new(&err);
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, alg, &err));
+        ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, cases[i][1], &err));
+        cjose_jwe_t *jwe = cjose_jwe_encrypt(jwk, hdr, plain, sizeof(plain) - 1, &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed (%s): %s", alg, err.message);
+        char *json = cjose_jwe_export_json(jwe, &err);
+        ck_assert_msg(NULL != json, "cjose_jwe_export_json failed (%s): %s", alg, err.message);
+        cjose_jwe_release(jwe);
+
+        json_t *form = json_loads(json, 0, NULL);
+        ck_assert(NULL != form);
+        json_t *ek = json_object_get(form, "encrypted_key");
+        if (empty)
+        {
+            ck_assert_msg(NULL == ek, "an empty encrypted key is written (%s)", alg);
+        }
+        else
+        {
+            ck_assert_msg(NULL != ek && json_is_string(ek) && 0 < json_string_length(ek), "the encrypted key is not written (%s)",
+                          alg);
+        }
+        json_decref(form);
+
+        jwe = cjose_jwe_import_json(json, strlen(json), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed (%s): %s", alg, err.message);
+        size_t len = 0;
+        uint8_t *out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+        ck_assert_msg(NULL != out, "cjose_jwe_decrypt failed (%s): %s", alg, err.message);
+        ck_assert_uint_eq(sizeof(plain) - 1, len);
+        ck_assert(0 == memcmp(plain, out, len));
+        cjose_get_dealloc()(out);
+        cjose_jwe_release(jwe);
+        cjose_get_dealloc()(json);
+        cjose_header_release(hdr);
+        cjose_jwk_release(jwk);
+    }
+
+    // with more than one recipient every one of them has its encrypted key
+    cjose_jwk_t *jwk[2]
+        = { cjose_jwk_import(JWK_OCT_16, strlen(JWK_OCT_16), &err), cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err) };
+    ck_assert(NULL != jwk[0] && NULL != jwk[1]);
+    cjose_header_t *protected_header = cjose_header_new(&err);
+    ck_assert(cjose_header_set(protected_header, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_header_t *rhdr[2] = { cjose_header_new(&err), cjose_header_new(&err) };
+    ck_assert(cjose_header_set(rhdr[0], CJOSE_HDR_ALG, CJOSE_HDR_ALG_A128KW, &err));
+    ck_assert(cjose_header_set(rhdr[1], CJOSE_HDR_ALG, CJOSE_HDR_ALG_RSA_OAEP, &err));
+    cjose_jwe_recipient_t rec[2]
+        = { { .jwk = jwk[0], .unprotected_header = rhdr[0] }, { .jwk = jwk[1], .unprotected_header = rhdr[1] } };
+    cjose_jwe_t *jwe = cjose_jwe_encrypt_multi(rec, 2, protected_header, NULL, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt_multi failed: %s", err.message);
+    char *json = cjose_jwe_export_json(jwe, &err);
+    ck_assert(NULL != json);
+    json_t *form = json_loads(json, 0, NULL);
+    ck_assert(NULL != form);
+    json_t *to = json_object_get(form, "recipients");
+    ck_assert_uint_eq(2, json_array_size(to));
+    for (size_t r = 0; r < 2; r++)
+    {
+        json_t *ek = json_object_get(json_array_get(to, r), "encrypted_key");
+        ck_assert_msg(NULL != ek && json_is_string(ek) && 0 < json_string_length(ek), "recipient %zu has no encrypted key", r);
+    }
+    json_decref(form);
+    cjose_get_dealloc()(json);
+    cjose_jwe_release(jwe);
+    cjose_header_release(rhdr[0]);
+    cjose_header_release(rhdr[1]);
+    cjose_header_release(protected_header);
+    cjose_jwk_release(jwk[0]);
+    cjose_jwk_release(jwk[1]);
+}
+END_TEST
+
 #ifdef HAVE_RSA_PKCS1_PADDING
 // a JWE made with RSA1_5 and the key, in the compact serialization
 static char *_rsa1_5_compact(const cjose_jwk_t *jwk, const char *enc, const uint8_t *plain, size_t plain_len)
@@ -5177,6 +5369,8 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_rsa_oaep_256);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_rsa_wrong_cek_length);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_json_shared_unprotected);
+    tcase_add_test(tc_jwe, test_cjose_jwe_import_json_rfc7520);
+    tcase_add_test(tc_jwe, test_cjose_jwe_export_json_encrypted_key);
     tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_null_err);
     tcase_add_test(tc_jwe, test_cjose_jwe_direct_rejects_encrypted_key);
     suite_add_tcase(suite, tc_jwe);
