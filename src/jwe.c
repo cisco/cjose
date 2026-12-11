@@ -3082,6 +3082,15 @@ static inline bool _cjose_add_json_part(json_t *obj, const char *key, struct _cj
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// RFC 7516 section 7.2.1: the "encrypted_key" member is present when the
+// encrypted key is not empty and absent when it is, as it is for Direct
+// Encryption and ECDH-ES
+static inline bool _cjose_add_json_encrypted_key(json_t *obj, struct _cjose_jwe_part_int *part, cjose_err *err)
+{
+    return 0 == part->raw_len || _cjose_add_json_part(obj, "encrypted_key", part, err);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 char *cjose_jwe_export_json(cjose_jwe_t *jwe, cjose_err *err)
 {
 
@@ -3116,7 +3125,7 @@ char *cjose_jwe_export_json(cjose_jwe_t *jwe, cjose_err *err)
     if (jwe->to_count == 1)
     {
         json_object_set(form, "header", jwe->to[0].unprotected);
-        if (!_cjose_add_json_part(form, "encrypted_key", &jwe->to[0].enc_key, err))
+        if (!_cjose_add_json_encrypted_key(form, &jwe->to[0].enc_key, err))
         {
             json_delete(form);
             return NULL;
@@ -3149,7 +3158,7 @@ char *cjose_jwe_export_json(cjose_jwe_t *jwe, cjose_err *err)
             json_array_append_new(recipients, recipient);
 
             json_object_set(recipient, "header", jwe->to[i].unprotected);
-            if (!_cjose_add_json_part(recipient, "encrypted_key", &jwe->to[i].enc_key, err))
+            if (!_cjose_add_json_encrypted_key(recipient, &jwe->to[i].enc_key, err))
             {
                 json_delete(form);
                 return NULL;
@@ -3306,10 +3315,14 @@ static inline bool _cjose_read_json_recipient(cjose_jwe_t *jwe,
         return false;
     }
 
-    if (!_cjose_jwe_import_json_part(&recipient->enc_key, true, json_object_get(obj, "encrypted_key"), err))
+    // RFC 7516 section 7.2.1 has the "encrypted_key" member absent when the
+    // encrypted key is empty; cjose wrote it empty before, which is taken too
+    json_t *encrypted_key = json_object_get(obj, "encrypted_key");
+    if (NULL == encrypted_key ? !_cjose_jwe_import_part(&recipient->enc_key, true, "", 0, err)
+                              : !_cjose_jwe_import_json_part(&recipient->enc_key, true, encrypted_key, err))
     {
         return false;
-    };
+    }
 
     recipient->unprotected = json_incref(json_object_get(obj, "header"));
 

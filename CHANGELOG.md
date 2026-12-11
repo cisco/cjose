@@ -23,6 +23,7 @@
 
 ### Fix
 
+* cjose_jwe_export_json writes no "encrypted_key" member for a recipient whose encrypted key is empty, as it is with Direct Encryption and ECDH-ES, and cjose_jwe_import_json takes a JWE without one as having an empty encrypted key. RFC 7516 section 7.2.1 has the member absent when the encrypted key is empty: cjose wrote it empty, and refused a JWE without it, such as the JSON serializations of the Direct Encryption and ECDH-ES examples of RFC 7520 (sections 5.6 and 5.5). A JWE with an empty "encrypted_key" is still taken (#230)
 * cjose_jwk_to_json exports a JWK with every member or not at all. The call that puts a member into the JSON was not checked, so that when there was no memory for it the member was left out and the rest returned as the key: a JWK without its "kty" or its "kid", an EC public key without its "y", a private key without its "d". That is CJOSE_ERR_NO_MEMORY now. So is a text that cannot be written out whole: it came from Jansson's json_dumps, which can return a text in which a member name, or a part of one, is missing when it has no memory to write it (#217)
 * cjose_jwk_create_oct_random reports CJOSE_ERR_CRYPTO when the random number generator fails, where it returned NULL without recording an error, and no longer takes a size that is not a multiple of 8. It and cjose_jwk_create_oct_spec wipe the octets of a key when there is no memory for the JWK that was to hold them (#217)
 * Enforce the disjointness of the three JWE header locations that RFC 7516 section 7.2.1 requires: the protected, shared unprotected and per-recipient header member names are checked per recipient, on import and on encryption. A repeated name was accepted and resolved by precedence, so an unauthenticated copy overrode the integrity-protected one, which for "alg" is the shape of an algorithm confusion bug (#188)
@@ -56,6 +57,8 @@ A128KW, A192KW and A256KW no longer take a key of a size other than the one they
 The base64 and base64url decoders refuse a value in which data follows a padding character, where 0.8.0 read the part in front of the padding and ignored the rest. That reaches everything that is decoded with them: the members of a JWK, the base64url encoded parts of a JWE or JWS, header parameters that hold a base64url value such as "apu", "apv" and "p2s", on encryption as well where the caller supplies one, and the callers of cjose_base64_decode and cjose_base64url_decode. Padding at the end of a value is accepted as before.
 
 ES256, ES384 and ES512 no longer sign or verify with a key on a curve other than the one they are defined with. A JWS that an earlier release signed that way, ES384 with a key on P-256 for example, is no longer verified by that key.
+
+cjose_jwe_export_json leaves the "encrypted_key" member out for Direct Encryption and ECDH-ES. cjose_jwe_import_json of 0.8.1 and earlier requires the member, so those releases refuse such a JWE in the JSON serialization that this one writes; the compact serialization is not affected.
 
 <a name="0.8.1"></a>
 ## [0.8.1](https://github.com/cisco/cjose/0.8.0..0.8.1)  (2026-09-14)
