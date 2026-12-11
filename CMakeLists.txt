@@ -93,7 +93,7 @@ if(CJOSE_ENABLE_ML_DSA AND OPENSSL_VERSION VERSION_LESS 3.5.0)
     message(FATAL_ERROR
         "CJOSE_ENABLE_ML_DSA requires OpenSSL >= 3.5.0 for ML-DSA, found ${OPENSSL_VERSION}")
 endif()
-find_package(Jansson 2.3 REQUIRED)
+find_package(Jansson 2.8 REQUIRED)
 
 if(WIN32)
     set(CJOSE_PLATFORM_LIBRARIES ws2_32)
