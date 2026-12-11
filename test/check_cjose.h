@@ -25,11 +25,9 @@ bool cjose_test_fips(void);
 
 // Adds a test that such a run leaves out, because it uses what a FIPS provider
 // does not have, or not for who asks for "fips=yes": the curve secp256k1,
-// X25519 or X448, the random number generator that OpenSSL has for tests, or,
-// where the provider was installed with -pedantic, an HMAC under a key of
-// fewer than 112 bits, which is what cjose_jwk_hkdf makes of a salt that
-// short. TEST is passed on as it is written: Check 0.12 makes the name of the
-// test from it
+// X25519 or X448, or the random number generator that OpenSSL has for tests.
+// TEST is passed on as it is written: Check 0.12 makes the name of the test
+// from it
 #define tcase_add_test_no_fips(TC, TEST) \
     do                                   \
     {                                    \

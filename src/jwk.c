@@ -23,6 +23,7 @@
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
 #include <openssl/param_build.h>
 
 // internal data structures
@@ -3328,31 +3329,47 @@ bool cjose_jwk_hkdf(const EVP_MD *md,
         return false;
     }
 
-    const char *digest_name = EVP_MD_get0_name(md);
-
-    // HKDF-Extract, HMAC-SHA256(salt, IKM) -> PRK
-    size_t prk_len = 0;
-    unsigned char prk[EVP_MAX_MD_SIZE];
-
-    if (NULL == EVP_Q_mac(NULL, "HMAC", NULL, digest_name, NULL, salt, salt_len, ikm, ikm_len, prk, sizeof(prk), &prk_len)
-        || prk_len != EVP_MD_get_size(md))
+    // a salt or input key material that has a length has to be there
+    if ((NULL == salt && 0 != salt_len) || (NULL == ikm && 0 != ikm_len))
     {
-        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
-        _cjose_cleanse(prk, sizeof(prk));
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         return false;
     }
 
-    // HKDF-Expand, HMAC-SHA256(PRK,0x01) -> OKM
-    const unsigned char t[] = { 0x01 };
-    size_t output_len = 0;
-    if (NULL == EVP_Q_mac(NULL, "HMAC", NULL, digest_name, NULL, prk, prk_len, t, sizeof(t), okm, okm_len, &output_len)
-        || output_len != okm_len)
+    // The HKDF of OpenSSL, and not the two HMACs that it is made of: the
+    // extract step has the salt as the key of its HMAC, and a FIPS provider
+    // that holds the key of an HMAC to 112 bits does not hold the salt of an
+    // HKDF to them. A salt of no octets is not passed on at all: it may be a
+    // null pointer, which newer releases of OpenSSL refuse as a parameter. It
+    // is the same HKDF without it: RFC 5869 section 2.2 has a salt that is
+    // not provided be as many zero octets as the hash has, and HMAC pads a
+    // key of no octets with zeros to the same key as those
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+    EVP_KDF_CTX *ctx = (NULL != kdf) ? EVP_KDF_CTX_new(kdf) : NULL;
+    if (NULL == ctx)
     {
         CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
-        _cjose_cleanse(prk, sizeof(prk));
+        EVP_KDF_free(kdf);
         return false;
     }
 
-    _cjose_cleanse(prk, sizeof(prk));
-    return true;
+    OSSL_PARAM params[4];
+    size_t n = 0;
+    params[n++] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *)EVP_MD_get0_name(md), 0);
+    params[n++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)(NULL != ikm ? ikm : (const uint8_t *)""), ikm_len);
+    if (0 != salt_len)
+    {
+        params[n++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, (void *)salt, salt_len);
+    }
+    params[n] = OSSL_PARAM_construct_end();
+
+    bool ok = (1 == EVP_KDF_derive(ctx, okm, okm_len, params));
+    if (!ok)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
+    }
+
+    EVP_KDF_CTX_free(ctx);
+    EVP_KDF_free(kdf);
+    return ok;
 }
