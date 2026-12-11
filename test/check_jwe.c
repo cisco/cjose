@@ -3656,6 +3656,15 @@ START_TEST(test_cjose_jwe_rsa1_5_no_key_from_encrypted_key)
         }
     }
 
+    // the rest encrypts with RSA1_5, which a FIPS provider that was installed
+    // with -pedantic refuses: up to here the encrypted keys are no more than
+    // decrypted, which it does
+    if (cjose_test_fips())
+    {
+        cjose_jwk_release(jwk);
+        return;
+    }
+
     // the key of a JWE with 8 octets behind it, encrypted to the recipient:
     // well-formed, and no content encryption key
     cjose_header_t *hdr = cjose_header_new(&err);
@@ -5150,12 +5159,19 @@ Suite *cjose_jwe_suite(void)
 #ifndef HAVE_RSA_PKCS1_PADDING
     tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_disabled);
 #else
-    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_encrypted_key_errors);
-    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_encrypted_key_errors_multi);
+    // not with a FIPS provider alone: each of these encrypts with RSA1_5, and
+    // a FIPS provider that was installed with -pedantic refuses to encrypt
+    // with its padding. The third also needs the random number generator
+    // that OpenSSL has for tests
+    if (!cjose_test_fips())
+    {
+        tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_encrypted_key_errors);
+        tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_encrypted_key_errors_multi);
 #if OPENSSL_VERSION_NUMBER >= 0x30100000L
-    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_random_failure);
+        tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_random_failure);
 #endif
-    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_secret_wiped);
+        tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_secret_wiped);
+    }
     tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_no_key_from_encrypted_key);
 #endif
     tcase_add_test(tc_jwe, test_cjose_jwe_rsa_oaep_256);

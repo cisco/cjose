@@ -26,6 +26,12 @@ jobs:
     # fips is set on the releases whose FIPS provider checks the digest of a
     # signature, which is 3.4 and newer: those are built with the FIPS provider
     # and run the tests a second time with it, see the steps at the end.
+    # RSA1_5 is compiled in on all of them, although it is off by default: a
+    # badly padded RSA1_5 encrypted key fails to decrypt in OpenSSL before 3.2
+    # and decrypts to a message that OpenSSL makes up for it from 3.2 on
+    # (implicit rejection), and cjose has to treat the two alike. The Build
+    # and Archs workflows compile it in with the OpenSSL of the platform only.
+    # The build without it is built and tested beside it.
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +73,7 @@ jobs:
     - name: Configure
       run: |
         cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
-              -DCJOSE_ENABLE_ML_DSA=${{ matrix.ml_dsa || 'OFF' }}
+              -DCJOSE_ENABLE_ML_DSA=${{ matrix.ml_dsa || 'OFF' }} -DCJOSE_ENABLE_RSA1_5=ON
     - name: Build
       run: cmake --build build --parallel
     - name: Check which OpenSSL the tests load
@@ -76,6 +82,15 @@ jobs:
         ldd build/check_cjose | grep -F "$OPENSSL_PREFIX/lib/libcrypto"
     - name: Test
       run: ctest --test-dir build --output-on-failure
+    # The build without RSA1_5, in a directory of its own: the other workflows
+    # have it with the OpenSSL of the platform only.
+    - name: Build and test without RSA1_5
+      run: |
+        cmake -S . -B build-default -DCMAKE_BUILD_TYPE=Debug -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
+              -DCJOSE_ENABLE_ML_DSA=${{ matrix.ml_dsa || 'OFF' }}
+        cmake --build build-default --parallel
+        ldd build-default/check_cjose | grep -F "$OPENSSL_PREFIX/lib/libcrypto"
+        ctest --test-dir build-default --output-on-failure
 
     # The tests again, with the FIPS provider of this OpenSSL as the only
     # provider of algorithms. It is installed with -pedantic, which has it be
@@ -111,7 +126,9 @@ jobs:
     # check_cjose is started itself and not through ctest, so that OPENSSL_CONF
     # reaches the tests alone. CJOSE_TEST_FIPS has the run fail if the
     # configuration did not take effect, and the tests of what OpenSSL does not
-    # have then are left out of it (tcase_add_test_no_fips).
+    # have then are left out of it (tcase_add_test_no_fips), as is what the
+    # tests encrypt with RSA1_5, which a provider installed with -pedantic
+    # refuses.
     - name: Test with the FIPS provider
       if: matrix.fips
       working-directory: test
