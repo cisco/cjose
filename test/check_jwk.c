@@ -2628,7 +2628,111 @@ START_TEST(test_cjose_jwk_hkdf)
     {
         ck_assert_msg(ephemeral_key[i] == expected[i], "HKDF failed on byte: %d", i);
     }
+
+    // a salt or input key material that has a length and is not there is
+    // refused
+    err.code = CJOSE_ERR_NONE;
+    ck_assert(!cjose_jwk_hkdf(EVP_sha256(), NULL, 16, empty, 0, ikm, ikm_len, ephemeral_key, ephemeral_key_len, &err));
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+    err.code = CJOSE_ERR_NONE;
+    ck_assert(!cjose_jwk_hkdf(EVP_sha256(), empty, 0, empty, 0, NULL, 16, ephemeral_key, ephemeral_key_len, &err));
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+
     free(ephemeral_key);
+}
+END_TEST
+
+// The keys of the two parties of RFC 7518 Appendix C, each with and without
+// its private member: that appendix gives the shared secret Z of the two
+static const char *JWK_EC_RFC7518_C_ALICE
+    = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"gI0GAILBdu7T53akrFmMyGcsF3n5dO7MmwNBHKW5SV0\","
+      "\"y\":\"SLW_xSffzlPWrHEVI30DHM_4egVwt3NQqeUD7nMFpps\",\"d\":\"0_NxaRPUMQoAJt50Gz8YiTr8gRTwyEaCumd-MToTmIo\"}";
+static const char *JWK_EC_RFC7518_C_ALICE_PUB
+    = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"gI0GAILBdu7T53akrFmMyGcsF3n5dO7MmwNBHKW5SV0\","
+      "\"y\":\"SLW_xSffzlPWrHEVI30DHM_4egVwt3NQqeUD7nMFpps\"}";
+static const char *JWK_EC_RFC7518_C_BOB
+    = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"weNJy2HscCSM6AEDTDg04biOvhFhyyWvOHQfeF_PxMQ\","
+      "\"y\":\"e8lnCO-AlStT-NJVX-crhB7QRYhiix03illJOVAOyck\",\"d\":\"VEmDZpDXXK8p8N0Cndsxs924q6nS1RXFASRl6BfUqdw\"}";
+static const char *JWK_EC_RFC7518_C_BOB_PUB
+    = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"weNJy2HscCSM6AEDTDg04biOvhFhyyWvOHQfeF_PxMQ\","
+      "\"y\":\"e8lnCO-AlStT-NJVX-crhB7QRYhiix03illJOVAOyck\"}";
+
+// the key that one party derives with the public key of the other is an oct
+// key of 256 bits with the octets that are expected
+static void _derived_key_is(cjose_jwk_t *derived, const uint8_t *expected, const char *what, size_t salt_len, cjose_err *err)
+{
+    ck_assert_msg(NULL != derived, "%s failed for a salt of %zu octets: %s", what, salt_len, err->message);
+    ck_assert(CJOSE_JWK_KTY_OCT == cjose_jwk_get_kty(derived, err));
+    ck_assert_uint_eq(256, cjose_jwk_get_keysize(derived, err));
+    ck_assert_msg(0 == memcmp(expected, cjose_jwk_get_keydata(derived, err), 32), "%s gave another key for a salt of %zu octets",
+                  what, salt_len);
+    cjose_jwk_release(derived);
+}
+
+START_TEST(test_cjose_jwk_derive_ecdh_ephemeral_key)
+{
+    cjose_err err;
+    memset(&err, 0, sizeof(err));
+
+    // HKDF with SHA-256 (RFC 5869) over the Z of RFC 7518 Appendix C, with no
+    // info and 32 octets of output, for a salt of the octets 0x01, 0x02 and
+    // so on. The values are from the two HMACs of RFC 5869 section 2, written
+    // out in Python, which also gives the test case of its Appendix A.1. The
+    // first two are the ones that a FIPS provider installed with -pedantic
+    // refused as long as cjose made those HMACs itself: the salt was the key
+    // of the first, and such a provider wants 112 bits of an HMAC key, which
+    // is 14 octets
+    static const struct
+    {
+        size_t salt_len;
+        uint8_t key[32];
+    } vectors[] = { { 0, { 0x57, 0xB2, 0x50, 0xDF, 0x88, 0x91, 0xF0, 0x17, 0xDF, 0x44, 0x98, 0xAB, 0xD2, 0xC6, 0x68, 0x1E,
+                           0xE3, 0xE3, 0x16, 0x87, 0xA3, 0x8A, 0xA6, 0xF6, 0x53, 0xDF, 0xCC, 0xA1, 0x52, 0xCC, 0x56, 0x2A } },
+                    { 13, { 0x25, 0xF0, 0x95, 0x49, 0x00, 0x03, 0x2E, 0xC0, 0x78, 0xCD, 0x62, 0xEE, 0xF8, 0xD4, 0x66, 0xE7,
+                            0x18, 0xB1, 0x04, 0xF4, 0xDA, 0x82, 0xBD, 0x25, 0xEC, 0xA5, 0xD0, 0xEF, 0x14, 0x1D, 0x4E, 0xC8 } },
+                    { 14, { 0x9B, 0x8B, 0x67, 0x58, 0x25, 0xD0, 0x6F, 0x5E, 0x24, 0xDB, 0x11, 0xE0, 0x03, 0x31, 0x0C, 0xB0,
+                            0x7E, 0x42, 0xD2, 0xB2, 0xC8, 0x9F, 0x94, 0xDC, 0x54, 0x81, 0xAB, 0xBF, 0x20, 0x1A, 0xD9, 0x57 } },
+                    { 32, { 0xCD, 0x0D, 0x9D, 0xD8, 0xA1, 0x5E, 0x44, 0xEA, 0xD5, 0x58, 0x21, 0x03, 0x62, 0x7B, 0x46, 0x0E,
+                            0xE5, 0xD4, 0x0A, 0xBF, 0xBB, 0x6F, 0x00, 0xF0, 0x30, 0xDC, 0xB8, 0x56, 0xE5, 0xF4, 0x04, 0xE8 } },
+                    { 65, { 0x49, 0xD1, 0xDD, 0xF4, 0x8E, 0x26, 0x76, 0x4C, 0xEB, 0xC0, 0xA9, 0x19, 0x8E, 0xAC, 0x54, 0x26,
+                            0x59, 0x80, 0x5D, 0xB2, 0xA8, 0x86, 0x76, 0x62, 0x83, 0xFD, 0x07, 0x30, 0xB7, 0x30, 0xA8, 0x3B } } };
+    uint8_t salt[65];
+    for (size_t i = 0; i < sizeof(salt); i++)
+    {
+        salt[i] = (uint8_t)(i + 1);
+    }
+
+    cjose_jwk_t *alice = cjose_jwk_import(JWK_EC_RFC7518_C_ALICE, strlen(JWK_EC_RFC7518_C_ALICE), &err);
+    cjose_jwk_t *alice_pub = cjose_jwk_import(JWK_EC_RFC7518_C_ALICE_PUB, strlen(JWK_EC_RFC7518_C_ALICE_PUB), &err);
+    cjose_jwk_t *bob = cjose_jwk_import(JWK_EC_RFC7518_C_BOB, strlen(JWK_EC_RFC7518_C_BOB), &err);
+    cjose_jwk_t *bob_pub = cjose_jwk_import(JWK_EC_RFC7518_C_BOB_PUB, strlen(JWK_EC_RFC7518_C_BOB_PUB), &err);
+    ck_assert(NULL != alice && NULL != alice_pub && NULL != bob && NULL != bob_pub);
+
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++)
+    {
+        const size_t len = vectors[i].salt_len;
+        const uint8_t *s = (0 == len) ? NULL : salt;
+
+        // each party with the public key of the other, and the deprecated name
+        _derived_key_is(cjose_jwk_derive_ecdh_ephemeral_key(alice, bob_pub, s, len, &err), vectors[i].key, "Alice", len, &err);
+        _derived_key_is(cjose_jwk_derive_ecdh_ephemeral_key(bob, alice_pub, s, len, &err), vectors[i].key, "Bob", len, &err);
+        _derived_key_is(cjose_jwk_derive_ecdh_secret(alice, bob_pub, s, len, &err), vectors[i].key, "the deprecated name", len,
+                        &err);
+    }
+
+    // a salt of no octets is no salt, also where there is a pointer to one
+    _derived_key_is(cjose_jwk_derive_ecdh_ephemeral_key(alice, bob_pub, salt, 0, &err), vectors[0].key, "a pointer and no length",
+                    0, &err);
+
+    // and one that has a length has to be there
+    memset(&err, 0, sizeof(err));
+    ck_assert(NULL == cjose_jwk_derive_ecdh_ephemeral_key(alice, bob_pub, NULL, 16, &err));
+    ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+
+    cjose_jwk_release(bob_pub);
+    cjose_jwk_release(bob);
+    cjose_jwk_release(alice_pub);
+    cjose_jwk_release(alice);
 }
 END_TEST
 
@@ -3971,6 +4075,7 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_create_RSA_random_weak_keysize);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_RSA_spec_weak_modulus);
     tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_derive_ecdh_bits_okp);
+    tcase_add_test(tc_jwk, test_cjose_jwk_derive_ecdh_ephemeral_key);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_P256_spec);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_rejects_out_of_range_private);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_P256_random);
@@ -4013,7 +4118,7 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_import_misplaced_padding);
     tcase_add_test(tc_jwk, test_cjose_jwk_EC_import_with_priv_export_with_pub);
     tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_import_EC_public_private_mismatch);
-    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_hkdf);
+    tcase_add_test(tc_jwk, test_cjose_jwk_hkdf);
     tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_private_key_wiped);
     tcase_add_test(tc_jwk, test_cjose_jwk_to_json_all_members);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_oct_wiped_on_failure);
