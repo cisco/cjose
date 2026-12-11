@@ -23,6 +23,9 @@ jobs:
     # 3.0.7: the release RHEL 9 is based on and the last 3.0.x whose EdDSA
     # signing dereferences a missing private key instead of failing (guarded in
     # 3.0.8).
+    # fips is set on the releases whose FIPS provider checks the digest of a
+    # signature, which is 3.4 and newer: those are built with the FIPS provider
+    # and run the tests a second time with it, see the steps at the end.
     strategy:
       fail-fast: false
       matrix:
@@ -32,10 +35,10 @@ jobs:
           - { openssl: 3.1.8, tag: openssl-3.1.8, sha256: d319da6aecde3aa6f426b44bbf997406d95275c5c59ab6f6ef53caaa079f456f }
           - { openssl: 3.2.6, tag: openssl-3.2.6, sha256: 89681a9ddaa9ed7cf25ea8ef61338db805200bae47d00510490623547380c148 }
           - { openssl: 3.3.7, tag: openssl-3.3.7, sha256: 4900be54e81c4dfe00bb1a10dad33fd8414833573c40d0e9e3274d4ed32e53a2 }
-          - { openssl: 3.4.7, tag: openssl-3.4.7, sha256: 7261c348e6e59bc7b635a30f98072e8817a1c60a7033bb570737394a3a061842 }
-          - { openssl: 3.5.8, tag: openssl-3.5.8, sha256: a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2, ml_dsa: ON }
-          - { openssl: 3.6.4, tag: openssl-3.6.4, sha256: 9bffaa1ad1e07b354c21bd3324ec02fa15579f45a7d0494b3e74bc449b7333ef, ml_dsa: ON }
-          - { openssl: 4.0.2, tag: openssl-4.0.2, sha256: 736b467530f916737b7031310ccb21d8218c6229e61e8e160cd1d3458cd543a8, ml_dsa: ON }
+          - { openssl: 3.4.7, tag: openssl-3.4.7, sha256: 7261c348e6e59bc7b635a30f98072e8817a1c60a7033bb570737394a3a061842, fips: ON }
+          - { openssl: 3.5.8, tag: openssl-3.5.8, sha256: a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2, ml_dsa: ON, fips: ON }
+          - { openssl: 3.6.4, tag: openssl-3.6.4, sha256: 9bffaa1ad1e07b354c21bd3324ec02fa15579f45a7d0494b3e74bc449b7333ef, ml_dsa: ON, fips: ON }
+          - { openssl: 4.0.2, tag: openssl-4.0.2, sha256: 736b467530f916737b7031310ccb21d8218c6229e61e8e160cd1d3458cd543a8, ml_dsa: ON, fips: ON }
 
     steps:
     - uses: actions/checkout@v5
@@ -49,7 +52,7 @@ jobs:
       uses: actions/cache@v6
       with:
         path: ~/openssl-${{ matrix.openssl }}
-        key: openssl-${{ matrix.openssl }}-${{ runner.os }}-${{ runner.arch }}
+        key: openssl-${{ matrix.openssl }}${{ matrix.fips && '-fips' || '' }}-${{ runner.os }}-${{ runner.arch }}
     - name: Build OpenSSL ${{ matrix.openssl }}
       if: steps.cache-openssl.outputs.cache-hit != 'true'
       working-directory: ${{ runner.temp }}
@@ -58,9 +61,9 @@ jobs:
         echo "${{ matrix.sha256 }}  openssl-${{ matrix.openssl }}.tar.gz" | sha256sum -c -
         tar xzf "openssl-${{ matrix.openssl }}.tar.gz"
         cd "openssl-${{ matrix.openssl }}"
-        ./config --prefix="$OPENSSL_PREFIX" --libdir=lib no-tests
+        ./config --prefix="$OPENSSL_PREFIX" --libdir=lib no-tests ${{ matrix.fips && 'enable-fips' || '' }}
         make -j"$(nproc)"
-        make install_sw
+        make install_sw ${{ matrix.fips && 'install_fips' || '' }}
     - name: Configure
       run: |
         cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
@@ -73,3 +76,46 @@ jobs:
         ldd build/check_cjose | grep -F "$OPENSSL_PREFIX/lib/libcrypto"
     - name: Test
       run: ctest --test-dir build --output-on-failure
+
+    # The tests again, with the FIPS provider of this OpenSSL as the only
+    # provider of algorithms. It is installed with -pedantic, which has it be
+    # strictly FIPS compliant instead of backwards compatible, and that is
+    # where cisco/cjose#210 showed: signing with PS256, PS384 and PS512 failed
+    # the check of the digest, because the padding was selected before it.
+    - name: Set up the FIPS provider
+      if: matrix.fips
+      run: |
+        export LD_LIBRARY_PATH="$OPENSSL_PREFIX/lib"
+        "$OPENSSL_PREFIX/bin/openssl" fipsinstall -pedantic -module "$OPENSSL_PREFIX/lib/ossl-modules/fips.so" \
+                                                  -out "$RUNNER_TEMP/fipsmodule.cnf"
+        cat > "$RUNNER_TEMP/openssl-fips.cnf" <<EOF
+        openssl_conf = openssl_init
+        config_diagnostics = 1
+        .include $RUNNER_TEMP/fipsmodule.cnf
+
+        [openssl_init]
+        providers = provider_sect
+        alg_section = algorithm_sect
+
+        [provider_sect]
+        fips = fips_sect
+        base = base_sect
+
+        [base_sect]
+        activate = 1
+
+        [algorithm_sect]
+        default_properties = fips=yes
+        EOF
+        OPENSSL_CONF="$RUNNER_TEMP/openssl-fips.cnf" "$OPENSSL_PREFIX/bin/openssl" list -providers
+    # check_cjose is started itself and not through ctest, so that OPENSSL_CONF
+    # reaches the tests alone. CJOSE_TEST_FIPS has the run fail if the
+    # configuration did not take effect, and the tests of what OpenSSL does not
+    # have then are left out of it (tcase_add_test_no_fips).
+    - name: Test with the FIPS provider
+      if: matrix.fips
+      working-directory: test
+      env:
+        OPENSSL_CONF: ${{ runner.temp }}/openssl-fips.cnf
+        CJOSE_TEST_FIPS: "1"
+      run: ../build/check_cjose

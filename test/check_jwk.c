@@ -3734,12 +3734,12 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_create_RSA_random);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_RSA_random_weak_keysize);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_RSA_spec_weak_modulus);
-    tcase_add_test(tc_jwk, test_cjose_jwk_derive_ecdh_bits_okp);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_derive_ecdh_bits_okp);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_P256_spec);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_rejects_out_of_range_private);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_P256_random);
-    tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_secp256k1_spec);
-    tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_secp256k1_random);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_create_EC_secp256k1_spec);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_create_EC_secp256k1_random);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_P384_spec);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_P384_random);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_EC_P521_spec);
@@ -3749,10 +3749,10 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_create_oct_random_inval);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_OKP_Ed25519_spec);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_OKP_Ed448_spec);
-    tcase_add_test(tc_jwk, test_cjose_jwk_create_OKP_X25519_spec);
-    tcase_add_test(tc_jwk, test_cjose_jwk_create_OKP_X448_spec);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_create_OKP_X25519_spec);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_create_OKP_X448_spec);
     tcase_add_test(tc_jwk, test_cjose_jwk_create_OKP_spec_invalid);
-    tcase_add_test(tc_jwk, test_cjose_jwk_create_OKP_random);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_create_OKP_random);
     tcase_add_test(tc_jwk, test_cjose_jwk_OKP_get_curve_invalid);
     tcase_add_test(tc_jwk, test_cjose_jwk_retain_release);
     tcase_add_test(tc_jwk, test_cjose_jwk_get_kty);
@@ -3760,8 +3760,8 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_to_json_ec);
     tcase_add_test(tc_jwk, test_cjose_jwk_to_json_rsa);
     tcase_add_test(tc_jwk, test_cjose_jwk_to_json_okp);
-    tcase_add_test(tc_jwk, test_cjose_jwk_to_json_okp_legacy_key);
-    tcase_add_test(tc_jwk, test_cjose_jwk_OKP_import_export);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_to_json_okp_legacy_key);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_OKP_import_export);
     tcase_add_test(tc_jwk, test_cjose_jwk_OKP_import_invalid);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_json_valid);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_json_invalid);
@@ -3774,11 +3774,11 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test(tc_jwk, test_cjose_jwk_import_data_after_padding);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_no_zero_termination);
     tcase_add_test(tc_jwk, test_cjose_jwk_import_with_base64url_padding);
-    tcase_add_test(tc_jwk, test_cjose_jwk_import_misplaced_padding);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_import_misplaced_padding);
     tcase_add_test(tc_jwk, test_cjose_jwk_EC_import_with_priv_export_with_pub);
-    tcase_add_test(tc_jwk, test_cjose_jwk_import_EC_public_private_mismatch);
-    tcase_add_test(tc_jwk, test_cjose_jwk_hkdf);
-    tcase_add_test(tc_jwk, test_cjose_jwk_private_key_wiped);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_import_EC_public_private_mismatch);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_hkdf);
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_private_key_wiped);
     tcase_add_test(tc_jwk, test_cjose_jwk_get_and_set_kid);
 #ifdef HAVE_ML_DSA
     tcase_add_test(tc_jwk, test_cjose_jwk_akp_rfc9964_vectors);
