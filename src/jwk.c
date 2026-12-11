@@ -121,6 +121,22 @@ bool cjose_jwk_release(cjose_jwk_t *jwk)
     return (NULL != jwk);
 }
 
+// puts a member into the JSON object of a JWK that is being exported and
+// lets go of the value, whether or not that worked. A member that could not
+// be put there is an error: without it what comes out is another key, or none
+static bool _cjose_jwk_json_set(json_t *json, const char *name, json_t **field, cjose_err *err)
+{
+    const int rc = json_object_set(json, name, *field);
+    json_decref(*field);
+    *field = NULL;
+    if (0 != rc)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
+        return false;
+    }
+    return true;
+}
+
 cjose_jwk_kty_t cjose_jwk_get_kty(const cjose_jwk_t *jwk, cjose_err *err)
 {
     if (!jwk)
@@ -187,6 +203,36 @@ bool cjose_jwk_set_kid(cjose_jwk_t *jwk, const char *kid, size_t len, cjose_err 
     return true;
 }
 
+// what Jansson writes of a JWK: counted when there is no text to write it to,
+// and refused when it does not fit in the text there is, or when the count
+// would leave no room for a terminator. A write that was refused is kept in
+// mind, since Jansson does not always look at what a write returned
+typedef struct
+{
+    char *text;
+    size_t size;
+    size_t len;
+    bool failed;
+} _cjose_jwk_dump;
+
+static int _cjose_jwk_dump_cb(const char *buffer, size_t size, void *data)
+{
+    _cjose_jwk_dump *dump = (_cjose_jwk_dump *)data;
+
+    if ((NULL != dump->text) ? (dump->size - dump->len < size) : (SIZE_MAX - dump->len <= size))
+    {
+        dump->failed = true;
+        return -1;
+    }
+    if (NULL != dump->text)
+    {
+        memcpy(dump->text + dump->len, buffer, size);
+    }
+    dump->len += size;
+
+    return 0;
+}
+
 char *cjose_jwk_to_json(const cjose_jwk_t *jwk, bool priv, cjose_err *err)
 {
     char *result = NULL;
@@ -212,9 +258,10 @@ char *cjose_jwk_to_json(const cjose_jwk_t *jwk, bool priv, cjose_err *err)
         CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto to_json_cleanup;
     }
-    json_object_set(json, "kty", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "kty", &field, err))
+    {
+        goto to_json_cleanup;
+    }
 
     // set kid
     if (NULL != jwk->kid)
@@ -225,9 +272,10 @@ char *cjose_jwk_to_json(const cjose_jwk_t *jwk, bool priv, cjose_err *err)
             CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
             goto to_json_cleanup;
         }
-        json_object_set(json, CJOSE_JWK_KID_STR, field);
-        json_decref(field);
-        field = NULL;
+        if (!_cjose_jwk_json_set(json, CJOSE_JWK_KID_STR, &field, err))
+        {
+            goto to_json_cleanup;
+        }
     }
 
     // set public fields
@@ -242,20 +290,33 @@ char *cjose_jwk_to_json(const cjose_jwk_t *jwk, bool priv, cjose_err *err)
         goto to_json_cleanup;
     }
 
-    // generate the string ...
-    char *str_jwk = json_dumps(json, JSON_ENCODE_ANY | JSON_COMPACT | JSON_PRESERVE_ORDER);
-    if (!str_jwk)
+    // generate the string: its length first, then the string itself, into a
+    // text of that length. Not with json_dumps(), which gives a text with a
+    // member name, or a part of one, missing when the text could not grow for
+    // it: Jansson does not look at what the write of a member name returned
+    const size_t flags = JSON_ENCODE_ANY | JSON_COMPACT | JSON_PRESERVE_ORDER;
+    _cjose_jwk_dump dump = { NULL, 0, 0, false };
+    if (0 != json_dump_callback(json, _cjose_jwk_dump_cb, &dump, flags) || dump.failed)
     {
         CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto to_json_cleanup;
     }
-    result = _cjose_strndup(str_jwk, -1, err);
-    if (!result)
+    dump.size = dump.len;
+    dump.len = 0;
+    dump.text = (char *)cjose_get_alloc()(dump.size + 1);
+    if (NULL == dump.text)
     {
-        cjose_get_dealloc()(str_jwk);
+        CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto to_json_cleanup;
     }
-    cjose_get_dealloc()(str_jwk);
+    if (0 != json_dump_callback(json, _cjose_jwk_dump_cb, &dump, flags) || dump.failed || dump.len != dump.size)
+    {
+        _cjose_cleanse_dealloc(dump.text, dump.size);
+        CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
+        goto to_json_cleanup;
+    }
+    dump.text[dump.size] = '\0';
+    result = dump.text;
 
 to_json_cleanup:
     if (json)
@@ -335,8 +396,10 @@ static bool _cjose_jwk_oct_private_fields(const cjose_jwk_t *jwk, json_t *json, 
     {
         return false;
     }
-    json_object_set(json, "k", field);
-    json_decref(field);
+    if (!_cjose_jwk_json_set(json, "k", &field, err))
+    {
+        return false;
+    }
 
     return true;
 }
@@ -348,14 +411,14 @@ cjose_jwk_t *cjose_jwk_create_oct_random(size_t keysize, cjose_err *err)
     cjose_jwk_t *jwk = NULL;
     uint8_t *buffer = NULL;
 
-    if (0 == keysize)
+    // an octet sequence has a whole number of octets: a size that is not one
+    // would be the size the key reports while it holds less than that
+    const size_t buffersize = keysize / 8;
+    if (0 == keysize || 0 != keysize % 8)
     {
         CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
         goto create_oct_failed;
     }
-
-    // resize to bytes
-    size_t buffersize = sizeof(uint8_t) * (keysize / 8);
 
     buffer = (uint8_t *)cjose_get_alloc()(buffersize);
     if (NULL == buffer)
@@ -365,6 +428,7 @@ cjose_jwk_t *cjose_jwk_create_oct_random(size_t keysize, cjose_err *err)
     }
     if (1 != RAND_bytes_ex(NULL, buffer, buffersize, 0))
     {
+        CJOSE_ERROR(err, CJOSE_ERR_CRYPTO);
         goto create_oct_failed;
     }
 
@@ -376,11 +440,8 @@ cjose_jwk_t *cjose_jwk_create_oct_random(size_t keysize, cjose_err *err)
     return jwk;
 
 create_oct_failed:
-    if (buffer)
-    {
-        cjose_get_dealloc()(buffer);
-        buffer = NULL;
-    }
+    // the buffer may hold the key by now
+    _cjose_cleanse_dealloc(buffer, buffersize);
 
     return NULL;
 }
@@ -413,11 +474,8 @@ cjose_jwk_t *cjose_jwk_create_oct_spec(const uint8_t *data, size_t len, cjose_er
     return jwk;
 
 create_oct_failed:
-    if (buffer)
-    {
-        cjose_get_dealloc()(buffer);
-        buffer = NULL;
-    }
+    // the buffer may hold the key by now
+    _cjose_cleanse_dealloc(buffer, len);
 
     return NULL;
 }
@@ -699,9 +757,10 @@ static bool _cjose_jwk_EC_public_fields(const cjose_jwk_t *jwk, json_t *json, cj
         CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto _ec_to_string_cleanup;
     }
-    json_object_set(json, "crv", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "crv", &field, err))
+    {
+        goto _ec_to_string_cleanup;
+    }
 
     uint8_t pub[1 + 2 * 66];
     size_t pub_len = 0;
@@ -739,9 +798,10 @@ static bool _cjose_jwk_EC_public_fields(const cjose_jwk_t *jwk, json_t *json, cj
     {
         goto _ec_to_string_cleanup;
     }
-    json_object_set(json, "x", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "x", &field, err))
+    {
+        goto _ec_to_string_cleanup;
+    }
     cjose_get_dealloc()(b64u);
     b64u = NULL;
 
@@ -760,9 +820,10 @@ static bool _cjose_jwk_EC_public_fields(const cjose_jwk_t *jwk, json_t *json, cj
     {
         goto _ec_to_string_cleanup;
     }
-    json_object_set(json, "y", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "y", &field, err))
+    {
+        goto _ec_to_string_cleanup;
+    }
     cjose_get_dealloc()(b64u);
     b64u = NULL;
 
@@ -837,9 +898,10 @@ static bool _cjose_jwk_EC_private_fields(const cjose_jwk_t *jwk, json_t *json, c
     {
         goto _ec_to_string_cleanup;
     }
-    json_object_set(json, "d", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "d", &field, err))
+    {
+        goto _ec_to_string_cleanup;
+    }
 
     result = true;
 
@@ -1299,9 +1361,10 @@ static bool _cjose_jwk_OKP_public_fields(const cjose_jwk_t *jwk, json_t *json, c
         CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto _okp_to_string_cleanup;
     }
-    json_object_set(json, "crv", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "crv", &field, err))
+    {
+        goto _okp_to_string_cleanup;
+    }
 
     // obtain the raw public key
     buffer = cjose_get_alloc()(numsize);
@@ -1325,9 +1388,10 @@ static bool _cjose_jwk_OKP_public_fields(const cjose_jwk_t *jwk, json_t *json, c
     {
         goto _okp_to_string_cleanup;
     }
-    json_object_set(json, "x", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "x", &field, err))
+    {
+        goto _okp_to_string_cleanup;
+    }
 
     result = true;
 
@@ -1378,9 +1442,10 @@ static bool _cjose_jwk_OKP_private_fields(const cjose_jwk_t *jwk, json_t *json, 
     {
         goto _okp_to_string_cleanup;
     }
-    json_object_set(json, "d", field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, "d", &field, err))
+    {
+        goto _okp_to_string_cleanup;
+    }
 
     result = true;
 
@@ -1618,9 +1683,10 @@ static bool _cjose_jwk_AKP_public_fields(const cjose_jwk_t *jwk, json_t *json, c
         CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         goto _akp_to_string_cleanup;
     }
-    json_object_set(json, CJOSE_JWK_ALG_STR, field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, CJOSE_JWK_ALG_STR, &field, err))
+    {
+        goto _akp_to_string_cleanup;
+    }
 
     if (!_cjose_jwk_akp_get_pub(keydata->key, keydata->alg, &pub, &publen, err))
     {
@@ -1635,9 +1701,10 @@ static bool _cjose_jwk_AKP_public_fields(const cjose_jwk_t *jwk, json_t *json, c
     {
         goto _akp_to_string_cleanup;
     }
-    json_object_set(json, CJOSE_JWK_PUB_STR, field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, CJOSE_JWK_PUB_STR, &field, err))
+    {
+        goto _akp_to_string_cleanup;
+    }
 
     result = true;
 
@@ -1673,9 +1740,10 @@ static bool _cjose_jwk_AKP_private_fields(const cjose_jwk_t *jwk, json_t *json, 
     {
         goto _akp_to_string_cleanup;
     }
-    json_object_set(json, CJOSE_JWK_PRIV_STR, field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, CJOSE_JWK_PRIV_STR, &field, err))
+    {
+        goto _akp_to_string_cleanup;
+    }
 
     result = true;
 
@@ -1944,9 +2012,10 @@ static inline bool _cjose_jwk_RSA_json_field(const BIGNUM *param, const char *na
     {
         goto RSA_json_field_cleanup;
     }
-    json_object_set(json, name, field);
-    json_decref(field);
-    field = NULL;
+    if (!_cjose_jwk_json_set(json, name, &field, err))
+    {
+        goto RSA_json_field_cleanup;
+    }
     result = true;
 
 RSA_json_field_cleanup:

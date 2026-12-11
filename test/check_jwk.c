@@ -10,6 +10,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/provider.h>
+#include <openssl/rand.h>
 #include <jansson.h>
 #include <check.h>
 #include <cjose/jwk.h>
@@ -512,6 +513,35 @@ START_TEST(test_cjose_jwk_create_oct_random_inval)
     jwk = cjose_jwk_create_oct_random(0, &err);
     ck_assert(NULL == jwk);
     ck_assert(CJOSE_ERR_INVALID_ARG == err.code);
+
+    // an octet sequence has a whole number of octets. A size that is not one
+    // gave a key of the octets below it that reported the size it was asked
+    // for, and below 8 bits a key of no octets at all
+    static const size_t sizes[] = { 1, 7, 9, 127, 130, 255, 257 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+    {
+        memset(&err, 0, sizeof(err));
+        jwk = cjose_jwk_create_oct_random(sizes[i], &err);
+        ck_assert_msg(NULL == jwk, "a key of %zu bits", sizes[i]);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+    }
+
+    // the ones that are whole are as they were, the smallest included
+    static const size_t whole[] = { 8, 136, 256 };
+    for (size_t i = 0; i < sizeof(whole) / sizeof(whole[0]); i++)
+    {
+        jwk = cjose_jwk_create_oct_random(whole[i], &err);
+        ck_assert_msg(NULL != jwk, "no key of %zu bits: %s", whole[i], err.message);
+        ck_assert_uint_eq(whole[i], cjose_jwk_get_keysize(jwk, &err));
+        char *json = cjose_jwk_to_json(jwk, true, &err);
+        ck_assert(NULL != json);
+        cjose_jwk_t *copy = cjose_jwk_import(json, strlen(json), &err);
+        ck_assert_msg(NULL != copy, "cjose_jwk_import failed (%zu bits): %s", whole[i], err.message);
+        ck_assert_uint_eq(whole[i], cjose_jwk_get_keysize(copy, &err));
+        cjose_jwk_release(copy);
+        _cjose_cleanse_dealloc(json, strlen(json));
+        cjose_jwk_release(jwk);
+    }
 }
 END_TEST
 
@@ -2956,6 +2986,212 @@ START_TEST(test_cjose_jwk_private_key_wiped)
 }
 END_TEST
 
+// allocators that can refuse a block, by its size or by its number, and that
+// look at one block on its way out
+static struct
+{
+    size_t refuse_len; // a block of this size is refused, 0 for none
+    size_t refuse_nth; // the allocation of this number is refused, 0 for none
+    size_t count;      // allocations asked for
+    size_t refused;    // and refused
+    size_t watch_len;  // the first block of this size is the one looked at, 0 for none
+    void *watched;
+    size_t watched_freed;   // times that block was freed
+    size_t watched_nonzero; // and had something in it at the time
+} _fault;
+
+static void *_fault_alloc(size_t len)
+{
+    _fault.count++;
+    if ((0 != _fault.refuse_len && len == _fault.refuse_len) || (0 != _fault.refuse_nth && _fault.count == _fault.refuse_nth))
+    {
+        _fault.refused++;
+        return NULL;
+    }
+    void *ptr = malloc(len > 0 ? len : 1);
+    if (0 != _fault.watch_len && len == _fault.watch_len && NULL == _fault.watched && 0 == _fault.watched_freed)
+    {
+        _fault.watched = ptr;
+    }
+    return ptr;
+}
+
+static void _fault_dealloc(void *ptr)
+{
+    if (NULL != ptr && ptr == _fault.watched)
+    {
+        _fault.watched_freed++;
+        for (size_t i = 0; i < _fault.watch_len; i++)
+        {
+            if (0 != ((const uint8_t *)ptr)[i])
+            {
+                _fault.watched_nonzero++;
+                break;
+            }
+        }
+        _fault.watched = NULL;
+    }
+    free(ptr);
+}
+
+static void *_fault_realloc(void *ptr, size_t len) { return (NULL == ptr) ? _fault_alloc(len) : realloc(ptr, len); }
+
+// a JWK is exported with every member or not at all. What put a member into
+// the JSON was not looked at, so that a failure there left the member out and
+// the rest came back as the key: a JWK without its "kty" or its "kid", a
+// private key without its "d", an EC key without its "y". And what wrote the
+// JSON out was Jansson's json_dumps, which can leave a member name, or a part
+// of one, out
+START_TEST(test_cjose_jwk_to_json_all_members)
+{
+    cjose_err err;
+    static const uint8_t e[] = { 0x01, 0x00, 0x01 };
+    static const char *const name[] = { "oct", "EC", "OKP", "RSA", "AKP" };
+    cjose_jwk_t *keys[5] = { NULL, NULL, NULL, NULL, NULL };
+    size_t nkeys = 0;
+
+    keys[nkeys++] = cjose_jwk_create_oct_random(256, &err);
+    keys[nkeys++] = cjose_jwk_create_EC_random(CJOSE_JWK_EC_P_256, &err);
+    keys[nkeys++] = cjose_jwk_create_OKP_random(CJOSE_JWK_OKP_ED25519, &err);
+    keys[nkeys++] = cjose_jwk_create_RSA_random(2048, e, sizeof(e), &err);
+#ifdef HAVE_ML_DSA
+    keys[nkeys++] = cjose_jwk_create_AKP_random(CJOSE_JWK_AKP_ML_DSA_44, &err);
+#endif
+
+    for (size_t k = 0; k < nkeys; k++)
+    {
+        ck_assert_msg(NULL != keys[k], "no %s key: %s", name[k], err.message);
+        ck_assert(cjose_jwk_set_kid(keys[k], "the-key", strlen("the-key"), &err));
+
+        for (int priv = 0; priv < 2; priv++)
+        {
+            char *expected = cjose_jwk_to_json(keys[k], 1 == priv, &err);
+            ck_assert_msg(NULL != expected, "cjose_jwk_to_json failed (%s): %s", name[k], err.message);
+
+            // the JSON is Jansson's, and so is the memory a member takes in
+            // it: one allocation of Jansson after the other is refused, until
+            // the export makes no more of them. Those of cjose and of OpenSSL
+            // are let through
+            size_t failures = 0;
+            for (size_t nth = 1;; nth++)
+            {
+                memset(&_fault, 0, sizeof(_fault));
+                _fault.refuse_nth = nth;
+                memset(&err, 0, sizeof(err));
+                json_set_alloc_funcs(_fault_alloc, _fault_dealloc);
+                char *json = cjose_jwk_to_json(keys[k], 1 == priv, &err);
+                // Jansson has the allocators of cjose again before anything
+                // is asserted
+                cjose_set_alloc_funcs(NULL, NULL, NULL);
+
+                if (0 == _fault.refused)
+                {
+                    ck_assert_msg(NULL != json, "cjose_jwk_to_json failed (%s): %s", name[k], err.message);
+                    ck_assert_str_eq(expected, json);
+                    _cjose_cleanse_dealloc(json, strlen(json));
+                    break;
+                }
+                if (NULL == json)
+                {
+                    ck_assert_msg(CJOSE_ERR_NO_MEMORY == err.code, "error %d for allocation %zu (%s)", (int)err.code, nth, name[k]);
+                    failures++;
+                }
+                else
+                {
+                    // an allocation that Jansson gets by without
+                    ck_assert_msg(0 == strcmp(expected, json),
+                                  "allocation %zu failed and the %s key is exported as another text%s%s", nth, name[k],
+                                  (1 == priv) ? "" : ": ", (1 == priv) ? "" : json);
+                    _cjose_cleanse_dealloc(json, strlen(json));
+                }
+                ck_assert_msg(nth < 10000, "the export of the %s key never gets by", name[k]);
+            }
+            // every member is an allocation, and more than one
+            ck_assert_msg(failures >= 3, "%zu allocations of the export of the %s key failed it", failures, name[k]);
+
+            _cjose_cleanse_dealloc(expected, strlen(expected));
+        }
+        cjose_jwk_release(keys[k]);
+    }
+}
+END_TEST
+
+// the octets of a key that did not become a key are wiped like those of one
+// that did: they were freed as they were when there was no memory for the JWK
+// that was to hold them
+START_TEST(test_cjose_jwk_create_oct_wiped_on_failure)
+{
+    cjose_err err;
+    // a size to know the octets of the key by: the first block of it that is
+    // asked for is theirs
+    uint8_t data[43];
+    memset(data, 0xA5, sizeof(data));
+
+    // the random number generator of OpenSSL is set up by its first use, with
+    // blocks of every size, and does not get over one of them being refused:
+    // it is used here first, should nothing before this test have done so
+    cjose_jwk_t *first = cjose_jwk_create_oct_random(8 * sizeof(data), &err);
+    ck_assert_msg(NULL != first, "cjose_jwk_create_oct_random failed: %s", err.message);
+    cjose_jwk_release(first);
+
+    for (int drawn = 0; drawn < 2; drawn++)
+    {
+        memset(&_fault, 0, sizeof(_fault));
+        _fault.refuse_len = sizeof(cjose_jwk_t);
+        _fault.watch_len = sizeof(data);
+        memset(&err, 0, sizeof(err));
+        cjose_set_alloc_funcs(_fault_alloc, _fault_realloc, _fault_dealloc);
+        cjose_jwk_t *jwk = (1 == drawn) ? cjose_jwk_create_oct_random(8 * sizeof(data), &err)
+                                        : cjose_jwk_create_oct_spec(data, sizeof(data), &err);
+        // back to the defaults before anything is asserted
+        cjose_set_alloc_funcs(NULL, NULL, NULL);
+        ERR_clear_error();
+
+        const char *what = (1 == drawn) ? "cjose_jwk_create_oct_random" : "cjose_jwk_create_oct_spec";
+        ck_assert_msg(NULL == jwk, "%s made a key without the memory for it", what);
+        ck_assert_msg(CJOSE_ERR_NO_MEMORY == err.code, "%s: error %d", what, (int)err.code);
+        ck_assert_msg(1 == _fault.refused, "%s: %zu allocations refused", what, _fault.refused);
+        ck_assert_msg(1 == _fault.watched_freed, "%s: the octets of the key were freed %zu times", what, _fault.watched_freed);
+        ck_assert_msg(0 == _fault.watched_nonzero, "%s: the octets of the key were freed as they were", what);
+    }
+}
+END_TEST
+
+// RAND_set0_public arrived with OpenSSL 3.1
+#if OPENSSL_VERSION_NUMBER >= 0x30100000L
+// a key that could not be drawn is an error like any other: it came back as
+// NULL with nothing in the error, which is then whatever it was before
+START_TEST(test_cjose_jwk_create_oct_random_failure)
+{
+    cjose_err err;
+
+    // the test random number generator of OpenSSL generates nothing until it
+    // is set up to
+    EVP_RAND *rand = EVP_RAND_fetch(NULL, "TEST-RAND", NULL);
+    ck_assert(NULL != rand);
+    EVP_RAND_CTX *ctx = EVP_RAND_CTX_new(rand, NULL);
+    EVP_RAND_free(rand);
+    ck_assert(NULL != ctx);
+
+    // it is the public generator of this thread for this one call only:
+    // OpenSSL owns it from here and makes its own again when it finds none
+    memset(&err, 0, sizeof(err));
+    ck_assert(1 == RAND_set0_public(NULL, ctx));
+    cjose_jwk_t *jwk = cjose_jwk_create_oct_random(256, &err);
+    ck_assert(1 == RAND_set0_public(NULL, NULL));
+    ERR_clear_error();
+
+    ck_assert_msg(NULL == jwk, "a key without a random number generator");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+
+    // and with the generator back
+    jwk = cjose_jwk_create_oct_random(256, &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_create_oct_random failed: %s", err.message);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+#endif
+
 START_TEST(test_cjose_jwk_get_and_set_kid)
 {
     cjose_err err;
@@ -3779,6 +4015,11 @@ Suite *cjose_jwk_suite(void)
     tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_import_EC_public_private_mismatch);
     tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_hkdf);
     tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_private_key_wiped);
+    tcase_add_test(tc_jwk, test_cjose_jwk_to_json_all_members);
+    tcase_add_test(tc_jwk, test_cjose_jwk_create_oct_wiped_on_failure);
+#if OPENSSL_VERSION_NUMBER >= 0x30100000L
+    tcase_add_test_no_fips(tc_jwk, test_cjose_jwk_create_oct_random_failure);
+#endif
     tcase_add_test(tc_jwk, test_cjose_jwk_get_and_set_kid);
 #ifdef HAVE_ML_DSA
     tcase_add_test(tc_jwk, test_cjose_jwk_akp_rfc9964_vectors);
