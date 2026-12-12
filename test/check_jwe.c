@@ -12,6 +12,7 @@
 #include "include/jwk_int.h"
 #include "include/jwe_int.h"
 #include "include/util_int.h"
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 #include <openssl/err.h>
@@ -2415,6 +2416,649 @@ START_TEST(test_cjose_jwe_import_json_shared_unprotected)
 }
 END_TEST
 
+#ifdef HAVE_RSA_PKCS1_PADDING
+// a JWE made with RSA1_5 and the key, in the compact serialization
+static char *_rsa1_5_compact(const cjose_jwk_t *jwk, const char *enc, const uint8_t *plain, size_t plain_len)
+{
+    cjose_err err;
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_RSA1_5, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, enc, &err));
+    cjose_jwe_t *jwe = cjose_jwe_encrypt(jwk, hdr, plain, plain_len, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed (%s): %s", enc, err.message);
+    char *compact = cjose_jwe_export(jwe, &err);
+    ck_assert(NULL != compact);
+    cjose_jwe_release(jwe);
+    cjose_header_release(hdr);
+    return compact;
+}
+
+// the encrypted key of a compact serialization
+static uint8_t *_compact_encrypted_key(const char *compact, size_t *ek_len)
+{
+    cjose_err err;
+    const char *first_dot = strchr(compact, '.');
+    ck_assert(NULL != first_dot);
+    const char *second_dot = strchr(first_dot + 1, '.');
+    ck_assert(NULL != second_dot);
+    uint8_t *ek = NULL;
+    ck_assert(cjose_base64url_decode(first_dot + 1, (size_t)(second_dot - first_dot - 1), &ek, ek_len, &err));
+    return ek;
+}
+
+// a compact serialization with another encrypted key, to be freed with free()
+static char *_compact_with_encrypted_key(const char *compact, const uint8_t *ek, size_t ek_len)
+{
+    cjose_err err;
+    char *ek_b64u = NULL;
+    size_t ek_b64u_len = 0;
+    ck_assert(cjose_base64url_encode(ek, ek_len, &ek_b64u, &ek_b64u_len, &err));
+    const char *first_dot = strchr(compact, '.');
+    ck_assert(NULL != first_dot);
+    const char *second_dot = strchr(first_dot + 1, '.');
+    ck_assert(NULL != second_dot);
+    const size_t hdr_len = (size_t)(first_dot - compact) + 1;
+    char *result = malloc(hdr_len + ek_b64u_len + strlen(second_dot) + 1);
+    ck_assert(NULL != result);
+    memcpy(result, compact, hdr_len);
+    memcpy(result + hdr_len, ek_b64u, ek_b64u_len);
+    strcpy(result + hdr_len + ek_b64u_len, second_dot);
+    cjose_get_dealloc()(ek_b64u);
+    return result;
+}
+
+// encrypted keys to put in the place of the one of a JWE: the first gives a
+// key of the right size, which is not the key of that JWE, and none of the
+// others gives a key
+#define RSA1_5_EKS 6
+static const char *const RSA1_5_EK_NAME[RSA1_5_EKS]
+    = { "a well-formed key of the right size", "a well-formed key of another size",           "no padding",
+        "an integer above the modulus",        "a length that is not the one of the modulus", "no encrypted key" };
+
+static void _rsa1_5_encrypted_keys(
+    const cjose_jwk_t *jwk, const char *enc, const char *longer_enc, uint8_t *ek[RSA1_5_EKS], size_t ek_len[RSA1_5_EKS])
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Mother";
+    const size_t modulus_len = cjose_jwk_get_keysize(jwk, &err) / 8;
+
+    char *other = _rsa1_5_compact(jwk, enc, plain, sizeof(plain) - 1);
+    char *longer = _rsa1_5_compact(jwk, longer_enc, plain, sizeof(plain) - 1);
+    ek[0] = _compact_encrypted_key(other, &ek_len[0]);
+    ek[1] = _compact_encrypted_key(longer, &ek_len[1]);
+    cjose_get_dealloc()(longer);
+    cjose_get_dealloc()(other);
+
+    for (size_t i = 2; i < RSA1_5_EKS; i++)
+    {
+        ek[i] = cjose_get_alloc()(modulus_len);
+        ck_assert(NULL != ek[i]);
+        ek_len[i] = modulus_len;
+    }
+    // OpenSSL before 3.2 reports this one as badly padded; 3.2 and newer
+    // answer it with a message of their own making, which for this value is
+    // not of the size of a key
+    memset(ek[2], 0x5a, modulus_len);
+    memset(ek[3], 0xff, modulus_len);
+    memset(ek[4], 0x5a, modulus_len);
+    ek_len[4] = modulus_len - 1;
+    ek_len[5] = 0;
+}
+
+// the keys of two recipients, which are told by their "kid"
+typedef struct
+{
+    const cjose_jwk_t *a;
+    const cjose_jwk_t *b;
+} _rsa1_5_keys;
+
+static const cjose_jwk_t *_rsa1_5_locator(cjose_jwe_t *jwe, cjose_header_t *hdr, void *data)
+{
+    (void)jwe;
+    const _rsa1_5_keys *keys = (const _rsa1_5_keys *)data;
+    const char *kid = json_string_value(json_object_get((json_t *)hdr, CJOSE_HDR_KID));
+    if (NULL == kid)
+    {
+        return NULL;
+    }
+    return (0 == strcmp(kid, "a")) ? keys->a : keys->b;
+}
+
+// RFC 7516 section 11.5: a recipient "MUST NOT distinguish between format,
+// padding, and length errors of encrypted keys", and is recommended to
+// substitute a content encryption key and go on. An RSA1_5 encrypted key that
+// gives no key was reported where it was found, which told it from one that
+// gives a key of the right size: that one fails when the content is decrypted
+START_TEST(test_cjose_jwe_rsa1_5_encrypted_key_errors)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    static const uint8_t zeros[64] = { 0 };
+    static const struct
+    {
+        const char *enc;
+        const char *longer_enc;
+        size_t cek_len;
+    } encs[] = { { CJOSE_HDR_ENC_A128GCM, CJOSE_HDR_ENC_A256GCM, 16 },
+                 { CJOSE_HDR_ENC_A128CBC_HS256, CJOSE_HDR_ENC_A256CBC_HS512, 32 } };
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+
+    for (size_t e = 0; e < sizeof(encs) / sizeof(encs[0]); e++)
+    {
+        const char *enc = encs[e].enc;
+        const size_t cek_len = encs[e].cek_len;
+        char *compact = _rsa1_5_compact(jwk, enc, plain, sizeof(plain) - 1);
+        uint8_t *ek[RSA1_5_EKS];
+        size_t ek_len[RSA1_5_EKS];
+        _rsa1_5_encrypted_keys(jwk, enc, encs[e].longer_enc, ek, ek_len);
+
+        const char *function = NULL;
+        unsigned long line = 0;
+        char message[256];
+        for (size_t i = 0; i < RSA1_5_EKS; i++)
+        {
+            const char *what = RSA1_5_EK_NAME[i];
+            char *tampered = _compact_with_encrypted_key(compact, ek[i], ek_len[i]);
+            cjose_jwe_t *jwe = cjose_jwe_import(tampered, strlen(tampered), &err);
+            ck_assert_msg(NULL != jwe, "cjose_jwe_import failed (%s, %s): %s", enc, what, err.message);
+
+            // every one of them is the same error, the one of the first
+            size_t len = 0;
+            ERR_clear_error();
+            memset(&err, 0, sizeof(err));
+            uint8_t *out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+            ck_assert_msg(NULL == out, "decrypted with %s (%s)", what, enc);
+            ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+            if (0 == i)
+            {
+                function = err.function;
+                line = err.line;
+                snprintf(message, sizeof(message), "%s", err.message);
+            }
+            ck_assert_msg(0 == strcmp(function, err.function) && line == err.line, "%s (%s) is reported at %s:%lu, not at %s:%lu",
+                          what, enc, err.function, err.line, function, line);
+            ck_assert_msg(0 == strcmp(message, err.message), "%s (%s) is reported as \"%s\", not as \"%s\"", what, enc, err.message,
+                          message);
+
+            // what the encrypted key gives is the same key every time, as it
+            // is for one that gives a key: something else than nothing, and
+            // not a key that the next JWE gets for the same encrypted key
+            uint8_t cek[3][64];
+            cjose_jwe_t *again = cjose_jwe_import(tampered, strlen(tampered), &err);
+            ck_assert(NULL != again);
+            cjose_jwe_t *from[3] = { jwe, jwe, again };
+            for (size_t n = 0; n < 3; n++)
+            {
+                ck_assert_msg(from[n]->to[0].fns.decrypt_ek(from[n]->to, from[n], jwk, &err), "%s (%s) is reported for itself",
+                              what, enc);
+                ck_assert(NULL != from[n]->cek);
+                ck_assert_uint_eq(cek_len, from[n]->cek_len);
+                memcpy(cek[n], from[n]->cek, cek_len);
+            }
+            ck_assert_msg(0 == memcmp(cek[0], cek[1], cek_len), "%s (%s) gives another key the second time", what, enc);
+            ck_assert_msg(0 != memcmp(cek[0], zeros, cek_len), "%s (%s) gives a key of zeros", what, enc);
+            if (0 == i)
+            {
+                // the key that it carries
+                ck_assert_msg(0 == memcmp(cek[0], cek[2], cek_len), "%s (%s) is not taken", what, enc);
+            }
+            else
+            {
+                ck_assert_msg(0 != memcmp(cek[0], cek[2], cek_len), "%s (%s) gives the same key in every JWE", what, enc);
+            }
+
+            cjose_jwe_release(again);
+            cjose_jwe_release(jwe);
+            free(tampered);
+        }
+
+        // and the encrypted key it came with still decrypts it
+        cjose_jwe_t *jwe = cjose_jwe_import(compact, strlen(compact), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import failed (%s): %s", enc, err.message);
+        size_t len = 0;
+        uint8_t *out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+        ck_assert_msg(NULL != out, "cjose_jwe_decrypt failed (%s): %s", enc, err.message);
+        ck_assert_uint_eq(sizeof(plain) - 1, len);
+        ck_assert(0 == memcmp(plain, out, len));
+        cjose_get_dealloc()(out);
+        cjose_jwe_release(jwe);
+
+        for (size_t i = 0; i < RSA1_5_EKS; i++)
+        {
+            cjose_get_dealloc()(ek[i]);
+        }
+        cjose_get_dealloc()(compact);
+    }
+
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
+// a second private key for the modulus of JWK_RSA: the first public exponent
+// from 17 on that the modulus allows, with its private exponent and no more
+static cjose_jwk_t *_rsa1_5_key_other_exponent(void)
+{
+    cjose_err err;
+    static const char *const members[] = { "n", "p", "q" };
+    BIGNUM *bn[3] = { NULL, NULL, NULL };
+
+    json_t *src = json_loads(JWK_RSA, 0, NULL);
+    ck_assert(NULL != src);
+    for (size_t i = 0; i < 3; i++)
+    {
+        const char *b64u = json_string_value(json_object_get(src, members[i]));
+        ck_assert(NULL != b64u);
+        uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        ck_assert(cjose_base64url_decode(b64u, strlen(b64u), &raw, &raw_len, &err));
+        bn[i] = BN_bin2bn(raw, (int)raw_len, NULL);
+        ck_assert(NULL != bn[i]);
+        cjose_get_dealloc()(raw);
+    }
+    json_decref(src);
+
+    // the exponents are inverses of each other modulo (p - 1)(q - 1)
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *phi = BN_new();
+    BIGNUM *gcd = BN_new();
+    BIGNUM *e2 = BN_new();
+    ck_assert(NULL != ctx && NULL != phi && NULL != gcd && NULL != e2);
+    ck_assert(1 == BN_sub_word(bn[1], 1) && 1 == BN_sub_word(bn[2], 1) && 1 == BN_mul(phi, bn[1], bn[2], ctx));
+    BN_ULONG word = 15;
+    do
+    {
+        word += 2;
+        ck_assert(1 == BN_set_word(e2, word) && 1 == BN_gcd(gcd, e2, phi, ctx));
+    } while (!BN_is_one(gcd));
+    BIGNUM *d2 = BN_mod_inverse(NULL, e2, phi, ctx);
+    ck_assert(NULL != d2);
+
+    uint8_t n_raw[256];
+    uint8_t e_raw[sizeof(BN_ULONG)];
+    uint8_t d_raw[256];
+    ck_assert(sizeof(n_raw) == (size_t)BN_num_bytes(bn[0]) && sizeof(e_raw) >= (size_t)BN_num_bytes(e2)
+              && sizeof(d_raw) >= (size_t)BN_num_bytes(d2));
+    cjose_jwk_rsa_keyspec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.n = n_raw;
+    spec.nlen = (size_t)BN_bn2bin(bn[0], n_raw);
+    spec.e = e_raw;
+    spec.elen = (size_t)BN_bn2bin(e2, e_raw);
+    spec.d = d_raw;
+    spec.dlen = (size_t)BN_bn2bin(d2, d_raw);
+    cjose_jwk_t *jwk = cjose_jwk_create_RSA_spec(&spec, &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_create_RSA_spec failed: %s", err.message);
+
+    OPENSSL_cleanse(d_raw, sizeof(d_raw));
+    BN_clear_free(d2);
+    BN_free(e2);
+    BN_free(gcd);
+    BN_clear_free(phi);
+    BN_CTX_free(ctx);
+    for (size_t i = 0; i < 3; i++)
+    {
+        BN_clear_free(bn[i]);
+    }
+    return jwk;
+}
+
+// the same through cjose_jwe_decrypt_multi, which compares the keys of the
+// recipients it finds a key for before it decrypts the content. Two
+// recipients that carry the same encrypted key for the same RSA key agree,
+// whether it gives a key or not; two that carry two different ones of these
+// six do not, and neither do two that carry the same one for two of the RSA
+// keys below that differ, in the modulus or in the exponents alone
+START_TEST(test_cjose_jwe_rsa1_5_encrypted_key_errors_multi)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    static const uint8_t e[] = { 0x01, 0x00, 0x01 };
+    static const char *const keys_name[] = { "one key", "one key in two JWKs", "two keys", "one modulus with two exponents" };
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+    cjose_jwk_t *jwk_again = cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err);
+    ck_assert_msg(NULL != jwk_again, "cjose_jwk_import failed: %s", err.message);
+    cjose_jwk_t *jwk_other = cjose_jwk_create_RSA_random(2048, e, sizeof(e), &err);
+    ck_assert_msg(NULL != jwk_other, "cjose_jwk_create_RSA_random failed: %s", err.message);
+    cjose_jwk_t *jwk_exponent = _rsa1_5_key_other_exponent();
+    const _rsa1_5_keys keys[] = { { jwk, jwk }, { jwk, jwk_again }, { jwk, jwk_other }, { jwk, jwk_exponent } };
+
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_RSA1_5, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_header_t *hdr_a = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr_a, CJOSE_HDR_KID, "a", &err));
+    cjose_header_t *hdr_b = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr_b, CJOSE_HDR_KID, "b", &err));
+
+    // encrypted keys for the first of the keys
+    uint8_t *ek[RSA1_5_EKS];
+    size_t ek_len[RSA1_5_EKS];
+    _rsa1_5_encrypted_keys(jwk, CJOSE_HDR_ENC_A128GCM, CJOSE_HDR_ENC_A256GCM, ek, ek_len);
+
+    // there are two outcomes, and each of them is the same error every time:
+    // that of recipients that agree on a key, which is not the key of the
+    // content, and that of recipients that do not
+    const char *function[2] = { NULL, NULL };
+    unsigned long line[2] = { 0, 0 };
+    char message[2][256];
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++)
+    {
+        // a JWE for two recipients, in the JSON serialization
+        cjose_jwe_recipient_t recipients[] = { { keys[k].a, hdr_a }, { keys[k].b, hdr_b } };
+        cjose_jwe_t *jwe = cjose_jwe_encrypt_multi(recipients, 2, hdr, NULL, plain, sizeof(plain) - 1, &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt_multi failed: %s", err.message);
+        char *json = cjose_jwe_export_json(jwe, &err);
+        ck_assert_msg(NULL != json, "cjose_jwe_export_json failed: %s", err.message);
+        cjose_jwe_release(jwe);
+
+        // as it is, it decrypts
+        jwe = cjose_jwe_import_json(json, strlen(json), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed: %s", err.message);
+        size_t len = 0;
+        uint8_t *out = cjose_jwe_decrypt_multi(jwe, _rsa1_5_locator, (void *)&keys[k], &len, &err);
+        ck_assert_msg(NULL != out, "cjose_jwe_decrypt_multi failed (%s): %s", keys_name[k], err.message);
+        ck_assert_uint_eq(sizeof(plain) - 1, len);
+        cjose_get_dealloc()(out);
+        cjose_jwe_release(jwe);
+
+        // every pair of the encrypted keys in the place of its two
+        const bool two_keys = (keys[k].b == jwk_other || keys[k].b == jwk_exponent);
+        for (size_t a = 0; a < RSA1_5_EKS; a++)
+        {
+            for (size_t b = 0; b < RSA1_5_EKS; b++)
+            {
+                const size_t pick[2] = { a, b };
+                json_t *form = json_loads(json, 0, NULL);
+                ck_assert(NULL != form);
+                json_t *to = json_object_get(form, "recipients");
+                ck_assert_uint_eq(2, json_array_size(to));
+                for (size_t r = 0; r < 2; r++)
+                {
+                    char *ek_b64u = NULL;
+                    size_t ek_b64u_len = 0;
+                    ck_assert(cjose_base64url_encode(ek[pick[r]], ek_len[pick[r]], &ek_b64u, &ek_b64u_len, &err));
+                    ck_assert(0 == json_object_set_new(json_array_get(to, r), "encrypted_key", json_string(ek_b64u)));
+                    cjose_get_dealloc()(ek_b64u);
+                }
+                char *tampered = json_dumps(form, JSON_COMPACT);
+                ck_assert(NULL != tampered);
+                json_decref(form);
+
+                jwe = cjose_jwe_import_json(tampered, strlen(tampered), &err);
+                ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed (%s, %s): %s", RSA1_5_EK_NAME[a], RSA1_5_EK_NAME[b],
+                              err.message);
+                ERR_clear_error();
+                memset(&err, 0, sizeof(err));
+                out = cjose_jwe_decrypt_multi(jwe, _rsa1_5_locator, (void *)&keys[k], &len, &err);
+                ck_assert_msg(NULL == out, "decrypted with %s and %s (%s)", RSA1_5_EK_NAME[a], RSA1_5_EK_NAME[b], keys_name[k]);
+                ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+
+                const size_t differ = (two_keys || a != b) ? 1 : 0;
+                if (NULL == function[differ])
+                {
+                    function[differ] = err.function;
+                    line[differ] = err.line;
+                    snprintf(message[differ], sizeof(message[differ]), "%s", err.message);
+                }
+                ck_assert_msg(0 == strcmp(function[differ], err.function) && line[differ] == err.line,
+                              "%s and %s (%s) are reported at %s:%lu, not at %s:%lu", RSA1_5_EK_NAME[a], RSA1_5_EK_NAME[b],
+                              keys_name[k], err.function, err.line, function[differ], line[differ]);
+                ck_assert_msg(0 == strcmp(message[differ], err.message), "%s and %s (%s) are reported as \"%s\", not as \"%s\"",
+                              RSA1_5_EK_NAME[a], RSA1_5_EK_NAME[b], keys_name[k], err.message, message[differ]);
+
+                cjose_jwe_release(jwe);
+                cjose_get_dealloc()(tampered);
+            }
+        }
+        cjose_get_dealloc()(json);
+    }
+    // and the two are not one
+    ck_assert(NULL != function[0] && NULL != function[1]);
+    ck_assert_msg(0 != strcmp(function[0], function[1]), "recipients that agree on a key and recipients that do not are told at %s",
+                  function[0]);
+
+    for (size_t i = 0; i < RSA1_5_EKS; i++)
+    {
+        cjose_get_dealloc()(ek[i]);
+    }
+    cjose_header_release(hdr_b);
+    cjose_header_release(hdr_a);
+    cjose_header_release(hdr);
+    cjose_jwk_release(jwk_exponent);
+    cjose_jwk_release(jwk_other);
+    cjose_jwk_release(jwk_again);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
+// RAND_set0_private arrived with OpenSSL 3.1
+#if OPENSSL_VERSION_NUMBER >= 0x30100000L
+// the secret behind the keys that stand in is drawn with the first RSA1_5
+// encrypted key. When it cannot be drawn that is an error, the same one
+// whatever the encrypted key gives, and it leaves no key behind
+START_TEST(test_cjose_jwe_rsa1_5_random_failure)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+    char *compact = _rsa1_5_compact(jwk, CJOSE_HDR_ENC_A128GCM, plain, sizeof(plain) - 1);
+    uint8_t garbage[256];
+    memset(garbage, 0x5a, sizeof(garbage));
+    char *tampered = _compact_with_encrypted_key(compact, garbage, sizeof(garbage));
+    cjose_jwe_t *jwe[2] = { cjose_jwe_import(compact, strlen(compact), &err), cjose_jwe_import(tampered, strlen(tampered), &err) };
+    ck_assert(NULL != jwe[0] && NULL != jwe[1]);
+
+    // the test random number generator of OpenSSL generates nothing until it
+    // is set up to
+    EVP_RAND *rand = EVP_RAND_fetch(NULL, "TEST-RAND", NULL);
+    ck_assert(NULL != rand);
+    EVP_RAND_CTX *ctx = EVP_RAND_CTX_new(rand, NULL);
+    EVP_RAND_free(rand);
+    ck_assert(NULL != ctx);
+
+    // it is the private generator of this thread for these two calls only:
+    // OpenSSL owns it from here and makes its own again when it finds none
+    cjose_err errs[2];
+    uint8_t *out[2];
+    size_t len = 0;
+    memset(errs, 0, sizeof(errs));
+    ck_assert(1 == RAND_set0_private(NULL, ctx));
+    for (size_t i = 0; i < 2; i++)
+    {
+        out[i] = cjose_jwe_decrypt(jwe[i], jwk, &len, &errs[i]);
+    }
+    ck_assert(1 == RAND_set0_private(NULL, NULL));
+    ERR_clear_error();
+
+    for (size_t i = 0; i < 2; i++)
+    {
+        ck_assert_msg(NULL == out[i], "decrypted without the secret");
+        ck_assert_int_eq(CJOSE_ERR_CRYPTO, errs[i].code);
+        ck_assert_msg(0 == strcmp(errs[0].function, errs[i].function) && errs[0].line == errs[i].line,
+                      "reported at %s:%lu, not at %s:%lu", errs[i].function, errs[i].line, errs[0].function, errs[0].line);
+        ck_assert_msg(!jwe[i]->has_ek_secret, "a secret that was not drawn counts as drawn");
+    }
+    // which is not where the content is decrypted
+    cjose_get_dealloc()(cjose_jwe_decrypt(jwe[1], jwk, &len, &err));
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+    ck_assert_msg(0 != strcmp(errs[1].function, err.function), "not reported before the content is decrypted");
+
+    // and with the generator back
+    out[0] = cjose_jwe_decrypt(jwe[0], jwk, &len, &err);
+    ck_assert_msg(NULL != out[0], "cjose_jwe_decrypt failed: %s", err.message);
+    ck_assert_uint_eq(sizeof(plain) - 1, len);
+    ck_assert(0 == memcmp(plain, out[0], len));
+    cjose_get_dealloc()(out[0]);
+
+    cjose_jwe_release(jwe[1]);
+    cjose_jwe_release(jwe[0]);
+    free(tampered);
+    cjose_get_dealloc()(compact);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+#endif
+
+// the secret that the keys that stand in are derived from is drawn when an
+// encrypted key is decrypted, and wiped when the JWE is released
+static const cjose_jwe_t *_rsa1_5_watched = NULL;
+static bool _rsa1_5_watched_wiped = false;
+
+static void _rsa1_5_watch_dealloc(void *ptr)
+{
+    if (NULL != ptr && ptr == (const void *)_rsa1_5_watched)
+    {
+        static const uint8_t zeros[sizeof(_rsa1_5_watched->ek_secret)] = { 0 };
+        _rsa1_5_watched_wiped = (0 == memcmp(zeros, _rsa1_5_watched->ek_secret, sizeof(zeros)));
+        _rsa1_5_watched = NULL;
+    }
+    free(ptr);
+}
+
+START_TEST(test_cjose_jwe_rsa1_5_secret_wiped)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "Setec Astronomy";
+    static const uint8_t zeros[sizeof(_rsa1_5_watched->ek_secret)] = { 0 };
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+    char *compact = _rsa1_5_compact(jwk, CJOSE_HDR_ENC_A128GCM, plain, sizeof(plain) - 1);
+    cjose_jwe_t *jwe = cjose_jwe_import(compact, strlen(compact), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import failed: %s", err.message);
+
+    ck_assert(!jwe->has_ek_secret);
+    size_t len = 0;
+    uint8_t *out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+    ck_assert_msg(NULL != out, "cjose_jwe_decrypt failed: %s", err.message);
+    cjose_get_dealloc()(out);
+    ck_assert(jwe->has_ek_secret);
+    ck_assert(0 != memcmp(zeros, jwe->ek_secret, sizeof(zeros)));
+
+    // what is in the JWE when it is freed
+    _rsa1_5_watched = jwe;
+    _rsa1_5_watched_wiped = false;
+    cjose_set_alloc_funcs(NULL, NULL, _rsa1_5_watch_dealloc);
+    cjose_jwe_release(jwe);
+    cjose_set_alloc_funcs(NULL, NULL, NULL);
+    ck_assert_msg(NULL == _rsa1_5_watched, "the JWE was not freed");
+    ck_assert_msg(_rsa1_5_watched_wiped, "the secret of the JWE is freed as it was");
+
+    cjose_get_dealloc()(compact);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
+// what the key that stands in must not be: the buffer of zeros that the
+// content encryption key starts out as, or the front of a decrypted key that
+// is longer than a content encryption key
+START_TEST(test_cjose_jwe_rsa1_5_no_key_from_encrypted_key)
+{
+    cjose_err err;
+    static const uint8_t plain[] = "chosen by the sender";
+    static const uint8_t zero_cek[16] = { 0 };
+    static const uint8_t iv[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    static const char *HDR = "{\"alg\":\"RSA1_5\",\"enc\":\"A128GCM\"}";
+    size_t len = 0;
+
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_RSA, strlen(JWK_RSA), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+    RSA *rsa = (RSA *)jwk->keydata;
+    const size_t modulus_len = (size_t)RSA_size(rsa);
+
+    // content that anyone can encrypt, under a key of zeros, behind an
+    // encrypted key that gives no key, of the right length and of another
+    char *part[5] = { NULL, NULL, NULL, NULL, NULL };
+    size_t part_len = 0;
+    uint8_t ct[sizeof(plain)], tag[16], garbage[512];
+    int outl = 0, finl = 0;
+    ck_assert(cjose_base64url_encode((const uint8_t *)HDR, strlen(HDR), &part[0], &part_len, &err));
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    ck_assert(NULL != ctx);
+    ck_assert(1 == EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, zero_cek, iv));
+    ck_assert(1 == EVP_EncryptUpdate(ctx, NULL, &outl, (const uint8_t *)part[0], (int)part_len));
+    ck_assert(1 == EVP_EncryptUpdate(ctx, ct, &outl, plain, (int)(sizeof(plain) - 1)));
+    ck_assert(1 == EVP_EncryptFinal_ex(ctx, ct + outl, &finl));
+#if defined(CJOSE_OPENSSL_11X)
+    ck_assert(1 == EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, sizeof(tag), tag));
+#else
+    ck_assert(1 == EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, sizeof(tag), tag));
+#endif
+    EVP_CIPHER_CTX_free(ctx);
+    ck_assert(cjose_base64url_encode(iv, sizeof(iv), &part[2], &part_len, &err));
+    ck_assert(cjose_base64url_encode(ct, sizeof(plain) - 1, &part[3], &part_len, &err));
+    ck_assert(cjose_base64url_encode(tag, sizeof(tag), &part[4], &part_len, &err));
+    ck_assert(modulus_len <= sizeof(garbage));
+    memset(garbage, 0x5a, sizeof(garbage));
+    for (size_t i = 0; i < 2; i++)
+    {
+        char compact[2048];
+        ck_assert(cjose_base64url_encode(garbage, modulus_len - i, &part[1], &part_len, &err));
+        snprintf(compact, sizeof(compact), "%s.%s.%s.%s.%s", part[0], part[1], part[2], part[3], part[4]);
+        cjose_get_dealloc()(part[1]);
+        cjose_jwe_t *jwe = cjose_jwe_import(compact, strlen(compact), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_import failed: %s", err.message);
+        memset(&err, 0, sizeof(err));
+        uint8_t *out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+        ck_assert_msg(NULL == out, "decrypted under a key of zeros");
+        ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+        cjose_jwe_release(jwe);
+    }
+    for (size_t i = 0; i < 5; i++)
+    {
+        if (1 != i)
+        {
+            cjose_get_dealloc()(part[i]);
+        }
+    }
+
+    // the key of a JWE with 8 octets behind it, encrypted to the recipient:
+    // well-formed, and no content encryption key
+    cjose_header_t *hdr = cjose_header_new(&err);
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ALG, CJOSE_HDR_ALG_RSA1_5, &err));
+    ck_assert(cjose_header_set(hdr, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+    cjose_jwe_t *jwe = cjose_jwe_encrypt(jwk, hdr, plain, sizeof(plain) - 1, &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt failed: %s", err.message);
+    char *compact = cjose_jwe_export(jwe, &err);
+    ck_assert(NULL != compact);
+    cjose_jwe_release(jwe);
+    jwe = cjose_jwe_import(compact, strlen(compact), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import failed: %s", err.message);
+    ck_assert(jwe->to[0].fns.decrypt_ek(jwe->to, jwe, jwk, &err));
+    ck_assert(NULL != jwe->cek);
+    ck_assert_uint_eq(16, jwe->cek_len);
+    uint8_t longer[24];
+    memcpy(longer, jwe->cek, 16);
+    memset(longer + 16, 0x42, sizeof(longer) - 16);
+    cjose_jwe_release(jwe);
+
+    uint8_t ek[512];
+    ck_assert(sizeof(ek) >= modulus_len);
+    const int ek_len = RSA_public_encrypt((int)sizeof(longer), longer, ek, rsa, RSA_PKCS1_PADDING);
+    ck_assert_int_eq((int)modulus_len, ek_len);
+    char *tampered = _compact_with_encrypted_key(compact, ek, (size_t)ek_len);
+    jwe = cjose_jwe_import(tampered, strlen(tampered), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import failed: %s", err.message);
+    memset(&err, 0, sizeof(err));
+    uint8_t *out = cjose_jwe_decrypt(jwe, jwk, &len, &err);
+    ck_assert_msg(NULL == out, "decrypted with the front of a key that is too long");
+    ck_assert_int_eq(CJOSE_ERR_CRYPTO, err.code);
+    cjose_jwe_release(jwe);
+    free(tampered);
+
+    cjose_get_dealloc()(compact);
+    cjose_header_release(hdr);
+    cjose_jwk_release(jwk);
+}
+END_TEST
+#endif // HAVE_RSA_PKCS1_PADDING
+
 #ifndef HAVE_RSA_PKCS1_PADDING
 // with RSA1_5 compiled out, the algorithm must be refused both when encrypting
 // and when a JWE carrying it is imported/decrypted
@@ -2672,6 +3316,14 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_encrypt_cbc_cek_random);
 #ifndef HAVE_RSA_PKCS1_PADDING
     tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_disabled);
+#else
+    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_encrypted_key_errors);
+    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_encrypted_key_errors_multi);
+#if OPENSSL_VERSION_NUMBER >= 0x30100000L
+    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_random_failure);
+#endif
+    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_secret_wiped);
+    tcase_add_test(tc_jwe, test_cjose_jwe_rsa1_5_no_key_from_encrypted_key);
 #endif
 #ifdef CJOSE_OPENSSL_102X
     tcase_add_test(tc_jwe, test_cjose_jwe_rsa_oaep_256);
