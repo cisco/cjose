@@ -392,6 +392,45 @@ static bool _cjose_jwe_reject_generated_param(cjose_jwe_t *jwe, _jwe_int_recipie
     return true;
 }
 
+// RFC 7516 section 7.2.1: a header parameter may be in the protected header, in
+// the shared unprotected header or in the recipient's own header, so the "epk"
+// of the key agreement is looked up in all three
+static char *_cjose_jwe_get_epk_raw(cjose_jwe_t *jwe, _jwe_int_recipient_t *recipient)
+{
+    json_t *epk
+        = _cjose_jwe_get_json_from_headers(jwe->hdr, jwe->shared_hdr, (cjose_header_t *)recipient->unprotected, CJOSE_HDR_EPK);
+    if (NULL == epk)
+    {
+        return NULL;
+    }
+    return json_dumps(epk, JSON_COMPACT | JSON_PRESERVE_ORDER | JSON_ENCODE_ANY);
+}
+
+// the header the Concat KDF reads "apu" and "apv" from: the same three locations
+static cjose_header_t *_cjose_jwe_kdf_header(cjose_jwe_t *jwe, _jwe_int_recipient_t *recipient, cjose_err *err)
+{
+    json_t *merged = json_object();
+    if (NULL == merged)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
+        return NULL;
+    }
+    const char *names[] = { CJOSE_HDR_APU, CJOSE_HDR_APV };
+    for (int i = 0; i < 2; i++)
+    {
+        json_t *value
+            = _cjose_jwe_get_json_from_headers(jwe->hdr, jwe->shared_hdr, (cjose_header_t *)recipient->unprotected, names[i]);
+        if (NULL != value && 0 != json_object_set(merged, names[i], value))
+        {
+            // a missing "apu" or "apv" would derive another key than the other side does
+            json_decref(merged);
+            CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
+            return NULL;
+        }
+    }
+    return (cjose_header_t *)merged;
+}
+
 // RFC 7518 section 4.6.1.1: the "epk" header holds the public key parameters of
 // the ephemeral key and nothing else, so a private member is refused on sight,
 // whatever the import would make of its value
@@ -1821,7 +1860,14 @@ static bool _cjose_jwe_encrypt_ek_ecdh_es(_jwe_int_recipient_t *recipient, cjose
     const char *algId = cjose_header_get(hdr, CJOSE_HDR_ENC, err);
     const size_t keylen = _cjose_jwe_keylen_from_enc(algId) / 8;
 
-    if (!cjose_concatkdf_create_otherinfo(algId, keylen * 8, hdr, &otherinfo, &otherinfo_len, err))
+    cjose_header_t *kdf_hdr = _cjose_jwe_kdf_header(jwe, recipient, err);
+    if (NULL == kdf_hdr)
+    {
+        goto cjose_encrypt_ek_ecdh_es_finish;
+    }
+    const bool otherinfo_ok = cjose_concatkdf_create_otherinfo(algId, keylen * 8, kdf_hdr, &otherinfo, &otherinfo_len, err);
+    json_decref((json_t *)kdf_hdr);
+    if (!otherinfo_ok)
     {
         goto cjose_encrypt_ek_ecdh_es_finish;
     }
@@ -1884,7 +1930,7 @@ static bool _cjose_jwe_decrypt_ek_ecdh_es(_jwe_int_recipient_t *recipient, cjose
         err = &local_err;
     }
     memset(err, 0, sizeof(cjose_err));
-    char *epk_json = cjose_header_get_raw(jwe->hdr, CJOSE_HDR_EPK, err);
+    char *epk_json = _cjose_jwe_get_epk_raw(jwe, recipient);
     if (NULL != epk_json)
     {
         if (_cjose_jwe_epk_is_public(epk_json, err))
@@ -1928,7 +1974,14 @@ static bool _cjose_jwe_decrypt_ek_ecdh_es(_jwe_int_recipient_t *recipient, cjose
     const char *algId = cjose_header_get(hdr, CJOSE_HDR_ENC, err);
     const size_t keylen = _cjose_jwe_keylen_from_enc(algId) / 8;
 
-    if (!cjose_concatkdf_create_otherinfo(algId, keylen * 8, hdr, &otherinfo, &otherinfo_len, err))
+    cjose_header_t *kdf_hdr = _cjose_jwe_kdf_header(jwe, recipient, err);
+    if (NULL == kdf_hdr)
+    {
+        goto cjose_decrypt_ek_ecdh_es_finish;
+    }
+    const bool otherinfo_ok = cjose_concatkdf_create_otherinfo(algId, keylen * 8, kdf_hdr, &otherinfo, &otherinfo_len, err);
+    json_decref((json_t *)kdf_hdr);
+    if (!otherinfo_ok)
     {
         goto cjose_decrypt_ek_ecdh_es_finish;
     }
@@ -2007,7 +2060,14 @@ static bool _cjose_jwe_encrypt_ek_ecdh_es_kw(
     // perform label, ConcatKDF -- for Key Agreement with Key Wrapping, AlgorithmID is the
     // "alg" header value (RFC 7518 4.6.2), and the derived key is a KEK sized for the key-wrap
     // algorithm rather than the CEK
-    if (!cjose_concatkdf_create_otherinfo(alg, kek_keysize * 8, jwe->hdr, &otherinfo, &otherinfo_len, err))
+    cjose_header_t *kdf_hdr = _cjose_jwe_kdf_header(jwe, recipient, err);
+    if (NULL == kdf_hdr)
+    {
+        goto cjose_encrypt_ek_ecdh_es_kw_finish;
+    }
+    const bool otherinfo_ok = cjose_concatkdf_create_otherinfo(alg, kek_keysize * 8, kdf_hdr, &otherinfo, &otherinfo_len, err);
+    json_decref((json_t *)kdf_hdr);
+    if (!otherinfo_ok)
     {
         goto cjose_encrypt_ek_ecdh_es_kw_finish;
     }
@@ -2069,7 +2129,7 @@ static bool _cjose_jwe_decrypt_ek_ecdh_es_kw(
         err = &local_err;
     }
     memset(err, 0, sizeof(cjose_err));
-    epk_json = cjose_header_get_raw(jwe->hdr, CJOSE_HDR_EPK, err);
+    epk_json = _cjose_jwe_get_epk_raw(jwe, recipient);
     if (NULL != epk_json)
     {
         if (_cjose_jwe_epk_is_public(epk_json, err))
@@ -2104,7 +2164,14 @@ static bool _cjose_jwe_decrypt_ek_ecdh_es_kw(
     }
 
     // perform label, ConcatKDF -- same AlgorithmID/keylen choice as the encrypt side
-    if (!cjose_concatkdf_create_otherinfo(alg, kek_keysize * 8, jwe->hdr, &otherinfo, &otherinfo_len, err))
+    cjose_header_t *kdf_hdr = _cjose_jwe_kdf_header(jwe, recipient, err);
+    if (NULL == kdf_hdr)
+    {
+        goto cjose_decrypt_ek_ecdh_es_kw_finish;
+    }
+    const bool otherinfo_ok = cjose_concatkdf_create_otherinfo(alg, kek_keysize * 8, kdf_hdr, &otherinfo, &otherinfo_len, err);
+    json_decref((json_t *)kdf_hdr);
+    if (!otherinfo_ok)
     {
         goto cjose_decrypt_ek_ecdh_es_kw_finish;
     }
