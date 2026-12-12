@@ -2590,10 +2590,14 @@ static inline bool _cjose_read_json_recipient(cjose_jwe_t *jwe,
         return false;
     }
 
-    if (!_cjose_jwe_import_json_part(&recipient->enc_key, true, json_object_get(obj, "encrypted_key"), err))
+    // RFC 7516 section 7.2.1 has the "encrypted_key" member absent when the
+    // encrypted key is empty; cjose wrote it empty before, which is taken too
+    json_t *encrypted_key = json_object_get(obj, "encrypted_key");
+    if (NULL == encrypted_key ? !_cjose_jwe_import_part(&recipient->enc_key, true, "", 0, err)
+                              : !_cjose_jwe_import_json_part(&recipient->enc_key, true, encrypted_key, err))
     {
         return false;
-    };
+    }
 
     recipient->unprotected = json_incref(json_object_get(obj, "header"));
 
