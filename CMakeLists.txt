@@ -49,7 +49,7 @@ endif()
 # Dependencies
 # ---------------------------------------------------------------------------
 find_package(OpenSSL 1.0.1 REQUIRED)
-find_package(Jansson 2.3 REQUIRED)
+find_package(Jansson 2.7 REQUIRED)
 
 if(WIN32)
     set(CJOSE_PLATFORM_LIBRARIES ws2_32)
