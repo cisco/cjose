@@ -3057,6 +3057,134 @@ START_TEST(test_cjose_jwe_import_json_shared_unprotected)
 }
 END_TEST
 
+// regression: the "epk" of ECDH-ES and the "apu" and "apv" that go into its Concat KDF
+// may sit in the protected header, in the shared unprotected header or in the recipient's
+// own header (RFC 7516 section 7.2.1; RFC 7518 section 4.6.1). Only the protected header
+// was read, so a JWE of another implementation that has them in the recipient header,
+// as jwcrypto writes them, was refused with "invalid argument".
+// The JWEs below are from jwcrypto 1.6.3, for the EC key JWK_EC_ECDH_ES_HDR. The first two
+// have "alg", "apu", "apv" and "epk" in the recipient header and only "enc" protected. The
+// third is the first one with "apu", "apv" and "epk" moved into the shared unprotected header.
+#define JWK_EC_ECDH_ES_HDR                                                                           \
+    "{\"crv\":\"P-256\",\"d\":\"pNYN_kXx9RyiUPGuQ31Oi16gRRo4XSJRlD_u6LMBit8\",\"kty\":\"EC\",\"x\":" \
+    "\"hbwSEceVrZA7Z71QGtw7qctL5UCw29wtZ9OkY7q4yaI\",\"y\":\"D9123TWNpWH0jM_yZFkLToVj9Pov94WbuVHgvYarDqA\"}"
+
+#define JWE_ECDH_ES_RECIPIENT_HDR                                                                                        \
+    "{\"ciphertext\":\"ODGmnzMVqM9LmSHj2jcDT8hrrOVDtA\",\"header\":{\"alg\":\"ECDH-ES\",\"apu\":\"QWxpY2U\",\"apv\":\""  \
+    "Qm9i\",\"epk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"YUIa-g_82ajaHynBFWDwNWbSErTWsE70uqRkdAV07Gk\",\"y\":\"xQX" \
+    "j3gihNN0Kb4z9YMKK_u2gR94dWZUP30m_pZfZB3U\"}},\"iv\":\"fsu2wi8ioXZoBsEI\",\"protected\":\"eyJlbmMiOiJBMTI"           \
+    "4R0NNIn0\",\"tag\":\"QCx_lAhpgmgjgbaeerAStw\"}"
+
+#define JWE_ECDH_ES_A128KW_RECIPIENT_HDR                                                                                 \
+    "{\"ciphertext\":\"0lBDWp3nC2YTI5BP3N42mZ93Un3VRUg6XJurBV0y11c\",\"encrypted_key\":\"TfIGBTB5gIt27b0qndA"            \
+    "KPQ_auuhB5cR1ho1Re1ZDgPqAKFopqz4frw\",\"header\":{\"alg\":\"ECDH-ES+A128KW\",\"apu\":\"QWxpY2U\",\"apv\":\"Qm9"     \
+    "i\",\"epk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"5Jk-dFudxOgOdYRWJ1FCIghz9Z7g_yOdZ00_5PH3jSo\",\"y\":\"8K3QFz" \
+    "yr5miWOvXxStQBc0K-cx86wQPParyCs2q4AQU\"}},\"iv\":\"95tu4Z8ElkIRkkeGDMtyNw\",\"protected\":\"eyJlbmMiOiJB"           \
+    "MTI4Q0JDLUhTMjU2In0\",\"tag\":\"d6ysIcKTZ6A2gA8U6gUHzA\"}"
+
+#define JWE_ECDH_ES_SHARED_HDR                                                                                           \
+    "{\"ciphertext\":\"ODGmnzMVqM9LmSHj2jcDT8hrrOVDtA\",\"header\":{\"alg\":\"ECDH-ES\"},\"iv\":\"fsu2wi8ioXZoBsEI"      \
+    "\",\"protected\":\"eyJlbmMiOiJBMTI4R0NNIn0\",\"tag\":\"QCx_lAhpgmgjgbaeerAStw\",\"unprotected\":{\"apu\":\"QWx"     \
+    "pY2U\",\"apv\":\"Qm9i\",\"epk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"YUIa-g_82ajaHynBFWDwNWbSErTWsE70uqRkdAV0" \
+    "7Gk\",\"y\":\"xQXj3gihNN0Kb4z9YMKK_u2gR94dWZUP30m_pZfZB3U\"}}}"
+
+static void _ecdh_es_header_locations_check(const char *json, const cjose_jwk_t *jwk, const char *where)
+{
+    cjose_err err;
+    cjose_jwe_t *jwe = cjose_jwe_import_json(json, strlen(json), &err);
+    ck_assert_msg(NULL != jwe, "cjose_jwe_import_json failed (%s): %s", where, err.message);
+
+    size_t plain_len = 0;
+    uint8_t *plain = cjose_jwe_decrypt(jwe, jwk, &plain_len, &err);
+    ck_assert_msg(NULL != plain, "cjose_jwe_decrypt failed with epk, apu and apv in %s: %s", where, err.message);
+    ck_assert(plain_len == strlen("Live long and prosper."));
+    ck_assert(memcmp("Live long and prosper.", plain, plain_len) == 0);
+
+    cjose_get_dealloc()(plain);
+    cjose_jwe_release(jwe);
+}
+
+START_TEST(test_cjose_jwe_import_json_ecdh_es_recipient_header)
+{
+    cjose_err err;
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_EC_ECDH_ES_HDR, strlen(JWK_EC_ECDH_ES_HDR), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+
+    _ecdh_es_header_locations_check(JWE_ECDH_ES_RECIPIENT_HDR, jwk, "the recipient header (ECDH-ES)");
+    _ecdh_es_header_locations_check(JWE_ECDH_ES_A128KW_RECIPIENT_HDR, jwk, "the recipient header (ECDH-ES+A128KW)");
+    _ecdh_es_header_locations_check(JWE_ECDH_ES_SHARED_HDR, jwk, "the shared unprotected header (ECDH-ES)");
+
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
+// the same on the encrypting side: an "apu" and "apv" in the recipient header have to
+// go into the Concat KDF, or no other implementation derives the same key
+START_TEST(test_cjose_jwe_ecdh_es_recipient_header_roundtrip)
+{
+    static const char *const algs[] = { CJOSE_HDR_ALG_ECDH_ES, CJOSE_HDR_ALG_ECDH_ES_A128KW };
+    cjose_err err;
+    cjose_jwk_t *jwk = cjose_jwk_import(JWK_EC_ECDH_ES_HDR, strlen(JWK_EC_ECDH_ES_HDR), &err);
+    ck_assert_msg(NULL != jwk, "cjose_jwk_import failed: %s", err.message);
+
+    for (size_t i = 0; i < sizeof(algs) / sizeof(algs[0]); i++)
+    {
+        cjose_header_t *protected_header = cjose_header_new(&err);
+        ck_assert(NULL != protected_header);
+        ck_assert(cjose_header_set(protected_header, CJOSE_HDR_ENC, CJOSE_HDR_ENC_A128GCM, &err));
+
+        cjose_header_t *unprotected_header = cjose_header_new(&err);
+        ck_assert(NULL != unprotected_header);
+        ck_assert(cjose_header_set(unprotected_header, CJOSE_HDR_ALG, algs[i], &err));
+        ck_assert(cjose_header_set(unprotected_header, CJOSE_HDR_APU, "QWxpY2U", &err));
+        ck_assert(cjose_header_set(unprotected_header, CJOSE_HDR_APV, "Qm9i", &err));
+
+        cjose_jwe_recipient_t rec = { .jwk = jwk, .unprotected_header = unprotected_header };
+        cjose_jwe_t *jwe
+            = cjose_jwe_encrypt_multi(&rec, 1, protected_header, NULL, (const uint8_t *)PLAINTEXT, strlen(PLAINTEXT), &err);
+        ck_assert_msg(NULL != jwe, "cjose_jwe_encrypt_multi (%s) failed: %s", algs[i], err.message);
+
+        char *json = cjose_jwe_export_json(jwe, &err);
+        ck_assert_msg(NULL != json, "cjose_jwe_export_json failed: %s", err.message);
+
+        cjose_jwe_t *jwe2 = cjose_jwe_import_json(json, strlen(json), &err);
+        ck_assert_msg(NULL != jwe2, "cjose_jwe_import_json failed: %s", err.message);
+
+        size_t plain_len = 0;
+        uint8_t *plain = cjose_jwe_decrypt(jwe2, jwk, &plain_len, &err);
+        ck_assert_msg(NULL != plain, "cjose_jwe_decrypt (%s) failed: %s", algs[i], err.message);
+        ck_assert(plain_len == strlen(PLAINTEXT));
+        ck_assert(memcmp(PLAINTEXT, plain, plain_len) == 0);
+
+        // the "apv" is part of the key derivation: with another one the decryption has to fail
+        const char *apv = strstr(json, "Qm9i");
+        ck_assert_msg(NULL != apv, "exported JSON lacks the apv: %s", json);
+        ck_assert_msg(NULL == strstr(apv + 1, "Qm9i"), "exported JSON has the apv twice: %s", json);
+        char *changed = (char *)cjose_get_alloc()(strlen(json) + 1);
+        ck_assert(NULL != changed);
+        strcpy(changed, json);
+        changed[apv - json] = 'Q';
+        changed[apv - json + 1] = '2';
+        cjose_jwe_t *jwe3 = cjose_jwe_import_json(changed, strlen(changed), &err);
+        ck_assert_msg(NULL != jwe3, "cjose_jwe_import_json failed: %s", err.message);
+        size_t plain3_len = 0;
+        uint8_t *plain3 = cjose_jwe_decrypt(jwe3, jwk, &plain3_len, &err);
+        ck_assert_msg(NULL == plain3, "cjose_jwe_decrypt (%s) succeeded with another apv", algs[i]);
+        cjose_jwe_release(jwe3);
+        cjose_get_dealloc()(changed);
+
+        cjose_get_dealloc()(plain);
+        cjose_jwe_release(jwe2);
+        cjose_get_dealloc()(json);
+        cjose_jwe_release(jwe);
+        cjose_header_release(unprotected_header);
+        cjose_header_release(protected_header);
+    }
+
+    cjose_jwk_release(jwk);
+}
+END_TEST
+
 // RFC 7520 section 5: the plaintext of its encryption examples (Figure 72)
 static const char *RFC7520_PLAINTEXT = "You can trust us to stick with you through thick and thin\xe2\x80\x93"
                                        "to the bitter end. And you can trust us to keep any secret of yours\xe2\x80\x93"
@@ -5369,6 +5497,8 @@ Suite *cjose_jwe_suite(void)
     tcase_add_test(tc_jwe, test_cjose_jwe_rsa_oaep_256);
     tcase_add_test(tc_jwe, test_cjose_jwe_decrypt_rsa_wrong_cek_length);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_json_shared_unprotected);
+    tcase_add_test(tc_jwe, test_cjose_jwe_import_json_ecdh_es_recipient_header);
+    tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_recipient_header_roundtrip);
     tcase_add_test(tc_jwe, test_cjose_jwe_import_json_rfc7520);
     tcase_add_test(tc_jwe, test_cjose_jwe_export_json_encrypted_key);
     tcase_add_test(tc_jwe, test_cjose_jwe_ecdh_es_null_err);
