@@ -71,7 +71,7 @@ only required for the deprecated build described at the end of this document.
 ### Libraries ###
 
 * OpenSSL >= 1.0.1h (or its API equivalent)
-* Jansson >= 2.3
+* Jansson >= 2.7 (upstream Jansson 2.7 crashes on deeply nested JSON, CVE-2016-4425: use 2.8 or newer, or a 2.7 with the fix that distributions ship)
 
 ## Getting Started ##
 

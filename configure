@@ -14885,9 +14885,9 @@ $as_echo "no" >&6; }
 fi
 
 
-{ $as_echo "$as_me:${as_lineno-$LINENO}: checking for json_object in -ljansson" >&5
-$as_echo_n "checking for json_object in -ljansson... " >&6; }
-if ${ac_cv_lib_jansson_json_object+:} false; then :
+{ $as_echo "$as_me:${as_lineno-$LINENO}: checking for json_stringn in -ljansson" >&5
+$as_echo_n "checking for json_stringn in -ljansson... " >&6; }
+if ${ac_cv_lib_jansson_json_stringn+:} false; then :
   $as_echo_n "(cached) " >&6
 else
   ac_check_lib_save_LIBS=$LIBS
@@ -14901,27 +14901,27 @@ cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 #ifdef __cplusplus
 extern "C"
 #endif
-char json_object ();
+char json_stringn ();
 int
 main ()
 {
-return json_object ();
+return json_stringn ();
   ;
   return 0;
 }
 _ACEOF
 if ac_fn_c_try_link "$LINENO"; then :
-  ac_cv_lib_jansson_json_object=yes
+  ac_cv_lib_jansson_json_stringn=yes
 else
-  ac_cv_lib_jansson_json_object=no
+  ac_cv_lib_jansson_json_stringn=no
 fi
 rm -f core conftest.err conftest.$ac_objext \
     conftest$ac_exeext conftest.$ac_ext
 LIBS=$ac_check_lib_save_LIBS
 fi
-{ $as_echo "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_jansson_json_object" >&5
-$as_echo "$ac_cv_lib_jansson_json_object" >&6; }
-if test "x$ac_cv_lib_jansson_json_object" = xyes; then :
+{ $as_echo "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_jansson_json_stringn" >&5
+$as_echo "$ac_cv_lib_jansson_json_stringn" >&6; }
+if test "x$ac_cv_lib_jansson_json_stringn" = xyes; then :
   cat >>confdefs.h <<_ACEOF
 #define HAVE_LIBJANSSON 1
 _ACEOF
@@ -14929,7 +14929,7 @@ _ACEOF
   LIBS="-ljansson $LIBS"
 
 else
-  as_fn_error $? "Jansson is missing; it is required for this software" "$LINENO" 5
+  as_fn_error $? "Jansson 2.7 or newer is required for this software" "$LINENO" 5
 
 fi
 

@@ -62,9 +62,9 @@ AC_ARG_WITH(
 )
 
 AC_CHECK_LIB([jansson],
-    [json_object],
+    [json_stringn],
     [],
-    [AC_MSG_ERROR([Jansson is missing; it is required for this software])]
+    [AC_MSG_ERROR([Jansson 2.7 or newer is required for this software])]
 )
 
 #### Allow risky rsa pkcs 1.5 for systems where this is really needed
