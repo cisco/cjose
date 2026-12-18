@@ -2332,6 +2332,40 @@ END_TEST
 
 #endif // HAVE_ML_DSA
 
+START_TEST(test_cjose_jws_none_signature_refused)
+{
+    cjose_err err;
+
+    // RFC 7518 section 3.6: the signature of an Unsecured JWS is empty. One
+    // with "alg": "none" and a signature was imported and read all the same
+    static const char *const refused[] = {
+        "eyJhbGciOiJub25lIn0.eA.QUJD",
+        "eyJhbGciOiJub25lIn0.eA.AA",
+        "eyJhbGciOiJub25lIn0.eA.N6T6m6U6NyC4H1lehe2SKKWN6zU-XapCSq1shOVtAxU",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+    {
+        memset(&err, 0, sizeof(err));
+        cjose_jws_t *jws = cjose_jws_import(refused[i], strlen(refused[i]), &err);
+        ck_assert_msg(NULL == jws, "cjose_jws_import accepted an \"alg\": \"none\" JWS with a signature: %s", refused[i]);
+        ck_assert_int_eq(CJOSE_ERR_INVALID_ARG, err.code);
+    }
+
+    // without one it is read, as before
+    static const char *accepted = "eyJhbGciOiJub25lIn0.eA.";
+    memset(&err, 0, sizeof(err));
+    cjose_jws_t *jws = cjose_jws_import(accepted, strlen(accepted), &err);
+    ck_assert_msg(NULL != jws, "cjose_jws_import refused an Unsecured JWS: %s", err.message);
+    ck_assert_int_eq(CJOSE_ERR_NONE, err.code);
+    uint8_t *plain = NULL;
+    size_t plain_len = 0;
+    ck_assert(cjose_jws_get_plaintext(jws, &plain, &plain_len, &err));
+    ck_assert_uint_eq(1, plain_len);
+    ck_assert('x' == plain[0]);
+    cjose_jws_release(jws);
+}
+END_TEST
+
 Suite *cjose_jws_suite(void)
 {
     Suite *suite = suite_create("jws");
@@ -2366,6 +2400,7 @@ Suite *cjose_jws_suite(void)
     tcase_add_test(tc_jws, test_cjose_jws_import_get_plain_after_verify);
     tcase_add_test(tc_jws, test_cjose_jws_verify_bad_params);
     tcase_add_test(tc_jws, test_cjose_jws_none);
+    tcase_add_test(tc_jws, test_cjose_jws_none_signature_refused);
     tcase_add_test(tc_jws, test_cjose_jws_verify_ps_sig_bad_length);
     tcase_add_test(tc_jws, test_cjose_jws_verify_ec_sig_bad_length);
     tcase_add_test(tc_jws, test_cjose_jws_crit_refused);
