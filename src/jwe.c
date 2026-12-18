@@ -3191,6 +3191,10 @@ _cjose_jwe_import_part(struct _cjose_jwe_part_int *part, bool empty_ok, const ch
 
     // copy the b64u part to the jwe
     part->b64u = _cjose_strndup(b64u, b64u_len, err);
+    if (NULL == part->b64u)
+    {
+        return false;
+    }
     part->b64u_len = b64u_len;
 
     // b64u decode the part
