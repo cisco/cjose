@@ -35,6 +35,9 @@ extern "C" {
 /** The Jose "kid" header attribute. */
 #define CJOSE_HDR_KID "kid"
 
+/** The JWS "b64" header parameter of RFC 7797: only its default, true, is accepted */
+#define CJOSE_HDR_B64 "b64"
+
 /** The Jose "epk" header attribte. */
 #define CJOSE_HDR_EPK "epk"
 
