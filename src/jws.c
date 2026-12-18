@@ -883,6 +883,16 @@ cjose_jws_t *cjose_jws_import(const char *cser, size_t cser_len, cjose_err *err)
         return NULL;
     }
 
+    // RFC 7518 section 3.6: the signature of a JWS whose "alg" is "none" is
+    // the empty octet sequence. One that carries a signature all the same is
+    // not an Unsecured JWS, and is refused rather than read as one
+    if (alg_none && 0 != jws->sig_len)
+    {
+        CJOSE_ERROR(err, CJOSE_ERR_INVALID_ARG);
+        cjose_jws_release(jws);
+        return NULL;
+    }
+
     return jws;
 }
 
