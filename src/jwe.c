@@ -2902,6 +2902,7 @@ cjose_jwe_t *cjose_jwe_encrypt_multi_iv(const cjose_jwe_recipient_t *recipients,
     jwe->hdr = json_deep_copy(protected_header);
     if (jwe->hdr == NULL)
     {
+        CJOSE_ERROR(err, CJOSE_ERR_NO_MEMORY);
         cjose_jwe_release(jwe);
         return NULL;
     }
