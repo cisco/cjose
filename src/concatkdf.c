@@ -41,7 +41,7 @@ static uint8_t *_cjose_concatkdf_apply_lendata(const uint8_t *data, const size_t
     return ptr;
 }
 
-size_t min_len(size_t a, size_t b) { return (a < b) ? a : b; }
+static size_t _cjose_min_len(size_t a, size_t b) { return (a < b) ? a : b; }
 
 ////////////////////////////////////////////////////////////////////////////////
 bool cjose_concatkdf_create_otherinfo(
@@ -157,7 +157,7 @@ uint8_t *cjose_concatkdf_derive(const size_t keylen,
         // remaining count (keylen - offset) cannot underflow.
         // hash holds derived key material; wipe it before returning to the allocator
         size_t amt = keylen - offset;
-        memcpy(buffer + offset, hash, min_len(hashlen, amt));
+        memcpy(buffer + offset, hash, _cjose_min_len(hashlen, amt));
         _cjose_cleanse_dealloc(hash, hashlen);
         offset += hashlen;
     }
